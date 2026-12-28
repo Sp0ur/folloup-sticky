@@ -67,6 +67,8 @@ constexpr uint32_t kAutoSleepLightSleepTimeoutSeconds =
     CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS;
 constexpr uint32_t kShutdownTaskStackWords = 3072;
 constexpr TickType_t kPowerButtonReleaseSettleDelay = pdMS_TO_TICKS(500);
+// How long to wait for the rails to drop before concluding USB is keeping the board up.
+constexpr TickType_t kPowerOffGraceDelay = pdMS_TO_TICKS(1000);
 
 TaskHandle_t s_shutdown_task = nullptr;
 std::atomic<bool> s_startup_complete = false;
@@ -1237,6 +1239,30 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
              ButtonIdName(event.button), ButtonEventName(event.event),
              static_cast<unsigned long>(event.pressed_ms));
 
+    // Stopping a hands-free take must work whatever is on screen, so it runs ahead of the
+    // overlay routing, and the click from that same press must not activate anything.
+    if (event.button == button_service::ButtonId::kAction) {
+        switch (event.event) {
+            case button_service::ButtonEvent::kPressDown:
+                if (recording_session_service::HandleStopPress()) {
+                    device_sleep_runtime::NotifyUserActivity();
+                    return;
+                }
+                break;
+            case button_service::ButtonEvent::kSingleClick:
+            case button_service::ButtonEvent::kDoubleClick:
+                if (recording_session_service::ConsumeStopClick(true)) {
+                    return;
+                }
+                break;
+            case button_service::ButtonEvent::kLongPressStart:
+                (void)recording_session_service::ConsumeStopClick(false);
+                break;
+            default:
+                break;
+        }
+    }
+
     const app_interaction::InputResult overlay_result =
         input_focus_runtime::HandleButtonEvent(event);
     PlayInteractionFeedback(overlay_result);
@@ -1306,9 +1332,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
     }
 
     // The ACTION press/hold gesture (arm on press-down, start on long-press,
-    // stop/cancel on release) is a global recording control, so it must be
-    // evaluated before per-screen page input. Taps (single/double click) fall
-    // through the switch's default below and are routed to the page handlers.
+    // stop/cancel on release) and its double-click (hands-free take) are global
+    // recording controls, so they must be evaluated before per-screen page input.
+    // Single clicks fall through the switch's default below to the page handlers.
     if (event.button == button_service::ButtonId::kAction) {
         const recording_session_service::Context recording_context =
             BuildRecordingSessionContext();
@@ -1322,6 +1348,9 @@ void HandleDispatchedButtonEvent(const button_service::ButtonEventInfo& event)
                 break;
             case button_service::ButtonEvent::kPressUp:
                 handled = recording_session_service::HandlePowerPressUp(recording_context);
+                break;
+            case button_service::ButtonEvent::kDoubleClick:
+                handled = recording_session_service::HandlePowerDoubleClick(recording_context);
                 break;
             default:
                 break;
@@ -1442,22 +1471,36 @@ void ShutdownTask(void*)
             ESP_LOGW(kTag, "Shutdown indicator refresh failed: %s",
                      esp_err_to_name(status_bar_err));
         }
+        // E-paper keeps its last image without power, so blank it or the board looks on.
+        // Best effort: a display failure must not stop the power-off.
+        const esp_err_t blank_err = display_service::PrepareForPowerOff();
+        if (blank_err != ESP_OK) {
+            ESP_LOGW(kTag, "Power-off screen blank failed: %s", esp_err_to_name(blank_err));
+        }
         ESP_LOGW(kTag, "Power button release settled; releasing power hold");
         const esp_err_t err = power_service::RequestShutdown();
         if (err != ESP_OK) {
-            overlay_runtime::SetShutdownRequestInProgress(false);
-            status_bar_runtime::SetShutdownIndicatorVisible(false);
-            const esp_err_t clear_err =
-                status_bar_runtime::UpdateDisplayStateAndRequestRefresh(
-                    display_service::RefreshMode::kPartial);
-            if (clear_err != ESP_OK && clear_err != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(kTag, "Shutdown indicator clear failed: %s",
-                         esp_err_to_name(clear_err));
-            }
             ESP_LOGW(kTag, "Shutdown request failed: %s", esp_err_to_name(err));
         } else {
-            overlay_runtime::SetShutdownRequestInProgress(false);
-            ESP_LOGW(kTag, "Shutdown request returned; board may still be powered");
+            vTaskDelay(kPowerOffGraceDelay);
+            ESP_LOGW(kTag, "Shutdown request returned; board is still powered");
+        }
+
+        // Only reached when the board stayed up: put the UI back.
+        overlay_runtime::SetShutdownRequestInProgress(false);
+        status_bar_runtime::SetShutdownIndicatorVisible(false);
+        const esp_err_t clear_err = status_bar_runtime::UpdateDisplayState();
+        if (clear_err != ESP_OK && clear_err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(kTag, "Shutdown indicator clear failed: %s", esp_err_to_name(clear_err));
+        }
+        // If blanking failed partway the panel never slept and WakeDisplay() would no-op.
+        const esp_err_t restore_err =
+            blank_err == ESP_OK
+                ? display_service::WakeDisplay()
+                : display_service::RefreshCurrentScreen(display_service::RefreshMode::kFull);
+        if (restore_err != ESP_OK) {
+            ESP_LOGW(kTag, "Screen restore after shutdown request failed: %s",
+                     esp_err_to_name(restore_err));
         }
     }
 }

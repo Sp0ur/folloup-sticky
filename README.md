@@ -87,6 +87,8 @@ Followup is driven entirely by the three physical controls: a rocker, the BOOT b
 | Rocker middle | Select / confirm |
 | BOOT, tap | Select / confirm |
 | BOOT, press and hold | Record — recording starts on the hold and stops when you let go |
+| BOOT, double-click | Record hands-free — press BOOT once to stop (2 minutes max) |
+| BOOT, during playback after recording | Skip the replay |
 | PWR, tap | Lock the screen, or unlock it |
 | PWR, hold ~1s | Open the shutdown confirmation |
 | PWR, hold 6s | Hardware power-off, straight from the PMIC |

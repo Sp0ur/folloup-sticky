@@ -62,7 +62,7 @@ void ConfigurePmicRails(Axp2101* pmic)
     pmic->enableButtonBatteryCharge();
 
     // Hardware power key. Three behaviors layered on one physical key:
-    //   - 1s hold from off powers the board on.
+    //   - ~0.5s hold from off powers the board on.
     //   - Short press and >=1s press each raise a distinct IRQ that the firmware owns
     //     (lock-screen toggle and shutdown confirmation respectively).
     //   - A sustained 6s hold lets the PMIC hard-cut the rails, so there is always a
@@ -70,7 +70,7 @@ void ConfigurePmicRails(Axp2101* pmic)
     // IrqLevelTime is what separates the short IRQ from the long one, so it has to sit
     // well below the 6s hardware cut for the software path to get a chance.
     pmic->SetPowerKeyPressOffTime(Axp2101::PowerKeyPressOffTime::k6S);
-    pmic->SetPowerKeyPressOnTime(Axp2101::PowerKeyPressOnTime::k1S);
+    pmic->SetPowerKeyPressOnTime(Axp2101::PowerKeyPressOnTime::k512Ms);
     pmic->SetIrqLevelTime(Axp2101::IrqLevelTime::k1S);
     pmic->SetButtonPowerOffEnabled(true);
 
@@ -99,7 +99,9 @@ esp_err_t EnablePowerHold()
     // The AXP2101 base ctor talks to the chip and aborts if it is absent; on this
     // board it feeds every rail, so a missing PMIC is unrecoverable by design.
     s_pmic = std::make_unique<Axp2101>(bus, WAVESHARE_AXP2101_I2C_ADDR, WAVESHARE_PMIC_IRQ_PIN);
+    s_pmic->LogPowerDiagnostics("before config");
     ConfigurePmicRails(s_pmic.get());
+    s_pmic->LogPowerDiagnostics("after config");
 
     ESP_LOGI(kTag, "AXP2101 power hold established (batt=%d%% vbus=%d charging=%d)",
              s_pmic->GetBatteryLevel(), s_pmic->isVbusIn() ? 1 : 0,

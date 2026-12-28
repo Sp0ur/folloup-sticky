@@ -123,6 +123,10 @@ esp_err_t RefreshCurrentScreen(const RefreshRequest& refresh_request);
 esp_err_t RefreshCurrentScreen(RefreshMode refresh_mode = RefreshMode::kPartial);
 esp_err_t EnterDisplaySleep();
 esp_err_t EnterLightSleep();
+// Blanks the panel with a full refresh, then sleeps it, so no stale image is left on the
+// glass once the rails drop. Blocks for the refresh (~2 s). If the board turns out to stay
+// powered (USB connected), WakeDisplay() restores the current screen.
+esp_err_t PrepareForPowerOff();
 esp_err_t WakeDisplay();
 esp_err_t RecoverAfterLightSleep();
 bool IsRefreshInProgress();

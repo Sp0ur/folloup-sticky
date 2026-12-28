@@ -22,7 +22,9 @@ namespace {
 
 constexpr const char* kTag = "RecordingService";
 constexpr uint32_t kPrerollMs = 1000;
-constexpr uint32_t kMaxRecordingMs = 10000;
+// 16 kHz mono PCM16 is ~32 KB/s, so this tops out just under 4 MB of the 8 MB PSRAM.
+// Upload and SD export stream the chunks, so neither needs a second copy.
+constexpr uint32_t kMaxRecordingMs = 120000;
 constexpr size_t kCaptureChunkSamples = 480;
 constexpr size_t kClipChunkSamples = 4096;
 constexpr uint32_t kCaptureTaskStackWords = 4096;

@@ -502,6 +502,9 @@ Current app-level button interactions are:
   firmware entirely and the PMIC cuts the rails.
 - The rocker middle key has no double-click or long-press action. Lock and
   shutdown moved to `PWR`; recording is exclusive to `BOOT`.
+- Double-clicking `BOOT` starts a hands-free take that runs until the next `BOOT`
+  press or the max duration. `HandleStopPress()` sees that press before overlay
+  routing, and `ConsumeStopClick()` drops its click so it activates nothing.
 - Pressing and holding `BOOT` arms then starts the recording-session flow;
   releasing stops it. See [Recording Flow](#recording-flow) for what happens
   between the release and the tag menu.
@@ -733,7 +736,7 @@ kIdle -> kArmed -> kStartCue -> kRecording -> kStopCue -> kPlayingBack
   (`SoundCue::kInterrupt`). Playback waits for the cue to complete rather than
   overlapping it, since both share the one codec output.
 - **kPlayingBack** — the take is replayed to the user from the PSRAM chunks, via
-  `playback_service::PlayClip`, on a short-lived worker task. Playback blocks for
+  `playback_service::PlayClip`, on the shared playback worker. Playback blocks for
   the length of the clip, so it cannot run on the cue-callback task.
 - **kAwaitingTagSelection** — the tag menu opens. **The clip is still only in
   PSRAM at this point.** That is the reason playback comes first: the user hears
@@ -778,7 +781,7 @@ On single-core builds, the shared task config maps the app core back to CPU0.
 | `wifi_callbacks` | `wifi_service` | 3 | CPU0 | App-facing Wi-Fi event delivery outside ESP event callbacks. |
 | `storage_service` | `storage_service` | 2 | CPU1 | Long-running SD operations such as format. |
 | `timezone_sync` | `timezone_service` | 2 | CPU0 | SNTP sync, system-time update, and RTC writeback. |
-| `clip_playback` | `recording_session_service` | 2 | CPU1 | Short-lived worker that replays a just-recorded clip. |
+| `playback` | `playback_service` | 5 | CPU1 | Long-lived worker that streams clips to the codec. PSRAM stack, so its jobs must not write flash. |
 
 The mapping intentionally keeps long-running SD work below input and audio
 capture. Future tasks should be added to `task_config` first, with a short
@@ -990,6 +993,12 @@ first clears and disables PCF85063 alarm/timer interrupt sources, then calls
 there and never returns; while VBUS is present the PMIC keeps the rail fed, so
 the call can return with the board still powered -- the log says as much, and
 unplugging USB completes the power-down.
+
+Before that call, the AppShell shutdown task runs
+`display_service::PrepareForPowerOff()`, which blanks the panel with a full refresh
+and sleeps it, because e-paper keeps its last image without power. If the board stays
+up on VBUS, the task restores the current screen. The 6s hardware power-off bypasses
+firmware, so it leaves the last image on the glass.
 ### `components/button_service`
 
 This C++ component owns app-facing button initialization and logging. It uses
@@ -1170,7 +1179,7 @@ keep SD mounted" as a required startup policy on this hardware revision.
 ### `components/playback_service`
 
 This component streams a clip to the codec. It is deliberately dumb: no policy,
-no task ownership, no state beyond "am I playing".
+and no state beyond "am I playing" and the one worker task callers share.
 
 Current scope:
 
@@ -1179,8 +1188,10 @@ Current scope:
   with no SD round-trip
 - `IsPlaying()` / `Stop()` for callers that need to interrupt
 
-Both entry points block for the length of the clip, so callers run them on a
-short-lived worker task. `PlayClip` exists for the review step after recording:
+Both entry points block for the length of the clip, so callers run them through
+`RunOnWorker(job)`. That worker is created once, with its stack in PSRAM: internal
+RAM is too fragmented at runtime to allocate a stack per clip, which made playback
+fail silently. Jobs on it must not write flash. `PlayClip` exists for the review step after recording:
 at that point the take has deliberately not been written to SD yet, so a clip the
 user discards never touches the card.
 
@@ -1195,7 +1206,7 @@ Current scope:
 - create a dedicated capture task that reads short PCM chunks from the codec
 - keep a one-second PSRAM-backed pre-roll ring buffer while armed
 - support starting a recording with or without pre-roll
-- store the active clip in PSRAM-backed chunks with a 10-second max duration
+- store the active clip in PSRAM-backed chunks with a 2-minute max duration
 - track a simple input-level percentage for UI/debug/VAD preparation
 - expose `Arm()`, `Start()`, `Finish()`, `Cancel()`, `DiscardClip()`, and
   `GetRecordedClip()`

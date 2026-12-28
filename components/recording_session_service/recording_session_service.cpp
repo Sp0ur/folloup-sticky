@@ -8,6 +8,7 @@
 #include <string>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -62,9 +63,15 @@ std::string s_pending_recording_id = {};
 // result that arrives after the session has moved on (cancel, failure, a new recording)
 // no longer matches and is dropped instead of driving a stale transition.
 uint32_t s_cue_token = 0;
-std::atomic<bool> s_playback_worker_active{false};
 // Set when BOOT is released before the start cue finishes; consumed by HandleStartCueResult.
 bool s_finish_pending_after_start_cue = false;
+// The current take was started by a double-click, so releasing BOOT does not end it.
+bool s_hands_free = false;
+// A stop press is waiting for its click to be swallowed. The deadline covers presses that
+// never resolve to a click event we see (e.g. a triple tap).
+bool s_swallow_click = false;
+int64_t s_swallow_click_deadline_us = 0;
+constexpr int64_t kSwallowClickWindowUs = 1000 * 1000;
 
 uint32_t ResolveClipDurationMs(const recording_service::RecordedClip& clip, uint32_t duration_ms)
 {
@@ -215,6 +222,7 @@ void ResetToIdleLocked()
     // session that was just cancelled.
     ++s_cue_token;
     s_finish_pending_after_start_cue = false;
+    s_hands_free = false;
 }
 
 void SyncRecordingStateLocked(const recording_service::UiState& state)
@@ -242,28 +250,6 @@ void NotifyLocked()
     handler(event, context);
 }
 
-// Playback blocks for the length of the clip, so it cannot run on the sound-cue callback
-// task. This mirrors the details page's short-lived worker: the shared_ptr keeps the PSRAM
-// clip alive for the duration even though nothing else references it yet.
-constexpr uint32_t kPlaybackWorkerStackWords = 4096;
-
-void AdvanceToTagSelection(const char* reason);
-
-void PlaybackWorker(void* arg)
-{
-    std::unique_ptr<recording_service::RecordedClipPtr> clip(
-        static_cast<recording_service::RecordedClipPtr*>(arg));
-    if (clip != nullptr && *clip != nullptr) {
-        const esp_err_t err = playback_service::PlayClip(*clip);
-        if (err != ESP_OK) {
-            ESP_LOGW(kTag, "Clip playback failed: %s", esp_err_to_name(err));
-        }
-    }
-    s_playback_worker_active.store(false, std::memory_order_release);
-    AdvanceToTagSelection("playback finished");
-    vTaskDelete(nullptr);
-}
-
 // Every route out of the stop cue lands here: playback done, playback refused to start, or
 // the stop cue itself failed. The clip is still unsaved, so the tag menu's Discard option
 // is what throws away a bad take.
@@ -289,10 +275,6 @@ bool StartClipPlayback(const recording_service::RecordedClipPtr& clip)
     if (clip == nullptr || clip->empty()) {
         return false;
     }
-    bool expected = false;
-    if (!s_playback_worker_active.compare_exchange_strong(expected, true)) {
-        return false;
-    }
 
     // Publish kPlayingBack before the worker can exist. The worker advances to tag
     // selection the moment it finishes, and a very short clip would otherwise beat this
@@ -304,12 +286,17 @@ bool StartClipPlayback(const recording_service::RecordedClipPtr& clip)
         NotifyLocked();
     }
 
-    auto* clip_copy = new recording_service::RecordedClipPtr(clip);
-    if (xTaskCreate(&PlaybackWorker, "clip_playback", kPlaybackWorkerStackWords, clip_copy,
-                    followup_task_config::kPriorityStorage, nullptr) != pdPASS) {
-        delete clip_copy;
-        s_playback_worker_active.store(false, std::memory_order_release);
-        ESP_LOGW(kTag, "Failed to start clip playback worker");
+    // Playback blocks for the length of the clip, so it cannot run on the sound-cue callback
+    // task. Capturing the shared_ptr keeps the PSRAM clip alive for the duration.
+    const bool started = playback_service::RunOnWorker([clip]() {
+        const esp_err_t err = playback_service::PlayClip(clip);
+        if (err != ESP_OK) {
+            ESP_LOGW(kTag, "Clip playback failed: %s", esp_err_to_name(err));
+        }
+        AdvanceToTagSelection("playback finished");
+    });
+    if (!started) {
+        ESP_LOGW(kTag, "Failed to start clip playback");
         // Phase is kPlayingBack here, which AdvanceToTagSelection accepts, so the caller's
         // fallback still lands correctly.
         return false;
@@ -603,6 +590,59 @@ bool HandlePowerPressUp(const Context&)
     return true;
 }
 
+bool HandlePowerDoubleClick(const Context& context)
+{
+    // Same path as press-and-hold, minus the release that would end the take.
+    if (!HandlePowerPressDown(context) || !HandlePowerLongPressStart(context)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_snapshot.phase == Phase::kStartCue || s_snapshot.phase == Phase::kRecording) {
+        s_hands_free = true;
+        ESP_LOGI(kTag, "Hands-free recording started");
+    }
+    return true;
+}
+
+bool HandleStopPress()
+{
+    bool finish_now = false;
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_hands_free && s_snapshot.phase == Phase::kStartCue) {
+            // The cue owns the transition out of kStartCue; see HandlePowerPressUp.
+            s_finish_pending_after_start_cue = true;
+        } else if (s_hands_free && s_snapshot.phase == Phase::kRecording) {
+            s_snapshot.phase = Phase::kSaving;
+            s_snapshot.last_status_message = "Preparing recording";
+            NotifyLocked();
+            finish_now = true;
+        } else if (s_snapshot.phase == Phase::kPlayingBack) {
+            // The worker advances to the tag menu once playback returns.
+            playback_service::Stop();
+        } else {
+            return false;
+        }
+        s_hands_free = false;
+        s_swallow_click = true;
+        s_swallow_click_deadline_us = esp_timer_get_time() + kSwallowClickWindowUs;
+    }
+    if (finish_now) {
+        ESP_LOGI(kTag, "Hands-free recording stopped");
+        (void)recording_service::Finish();
+    }
+    return true;
+}
+
+bool ConsumeStopClick(bool is_click)
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    const bool pending =
+        s_swallow_click && esp_timer_get_time() < s_swallow_click_deadline_us;
+    s_swallow_click = false;
+    return pending && is_click;
+}
+
 bool SubmitTagSelection(int selected_index)
 {
     if (Init() != ESP_OK) {
@@ -775,6 +815,7 @@ void HandleRecordingEvent(const recording_service::Event& event)
                 s_snapshot.last_status_message = kRecordingStatus;
             }
         } else if (event.state == recording_service::State::kClipReady) {
+            s_hands_free = false;  // Also reached by hitting the max duration.
             if (should_show_tag_selection) {
                 // Stop cue first, then playback, then the tag menu. HandleStopCueResult
                 // drives the rest; queue_stop_cue defers the PlayCue call until the lock
