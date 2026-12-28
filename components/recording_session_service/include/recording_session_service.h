@@ -91,6 +91,19 @@ const std::array<TagOption, 4>& TagOptions();
 bool HandlePowerPressDown(const Context& context);
 bool HandlePowerLongPressStart(const Context& context);
 bool HandlePowerPressUp(const Context& context);
+
+// Starts a hands-free take: it keeps recording until the next press, or the max duration.
+bool HandlePowerDoubleClick(const Context& context);
+
+// Call for every ACTION press-down before any other routing, including overlays. Stops a
+// hands-free take, or skips the post-recording replay. Returns true if it used the press,
+// in which case the click that press produces must be dropped via ConsumeStopClick().
+bool HandleStopPress();
+
+// Returns true once for the click belonging to a press HandleStopPress() used, so that press
+// does not also activate whatever is on screen. `is_click` is false for a long press, which
+// produces no click and so just ends the wait.
+bool ConsumeStopClick(bool is_click);
 bool SubmitTagSelection(int selected_index);
 // Re-run transcription on an already-archived recording (e.g. an audio-only idea). Reuses the
 // live transcription pipeline: on success the transcript is saved to SD and the usual toasts

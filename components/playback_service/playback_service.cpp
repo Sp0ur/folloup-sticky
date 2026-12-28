@@ -4,10 +4,17 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 #include "audio_codec.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "followup_task_config.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
 #include "waveshare_board.h"
 
 namespace playback_service {
@@ -19,6 +26,12 @@ constexpr size_t kChunkSamples = 512;
 
 std::atomic<bool> s_playing{false};
 std::atomic<bool> s_stop_requested{false};
+
+constexpr uint32_t kWorkerStackBytes = 8192;
+std::mutex s_worker_mutex;
+TaskHandle_t s_worker_task = nullptr;
+bool s_worker_busy = false;
+std::function<void()> s_worker_job;
 
 // Minimal validation of a canonical 44-byte PCM WAV header. Recordings are always
 // written by this firmware (16 kHz mono 16-bit), so this only sanity-checks the
@@ -54,6 +67,27 @@ AudioCodec* BeginPlayback(const char* what)
 struct PlayingGuard {
     ~PlayingGuard() { s_playing.store(false, std::memory_order_relaxed); }
 };
+
+// Lives forever: a PSRAM-stack task that deletes itself needs a second, internal-RAM task
+// to free it, which could fail for the same reason per-clip workers did.
+void WorkerTask(void*)
+{
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        std::function<void()> job;
+        {
+            std::lock_guard<std::mutex> lock(s_worker_mutex);
+            job = std::move(s_worker_job);
+            s_worker_job = nullptr;
+        }
+        if (job) {
+            job();
+            job = nullptr;  // Release the clip before accepting another job.
+        }
+        std::lock_guard<std::mutex> lock(s_worker_mutex);
+        s_worker_busy = false;
+    }
+}
 
 }  // namespace
 
@@ -168,6 +202,36 @@ esp_err_t PlayClip(const recording_service::RecordedClipPtr& clip)
              static_cast<unsigned>(total_samples),
              s_stop_requested.load(std::memory_order_relaxed) ? 1 : 0);
     return result;
+}
+
+bool RunOnWorker(std::function<void()> job)
+{
+    if (!job) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(s_worker_mutex);
+    if (s_worker_busy) {
+        ESP_LOGI(kTag, "Playback worker busy; ignoring request");
+        return false;
+    }
+    if (s_worker_task == nullptr) {
+        const BaseType_t created = xTaskCreatePinnedToCoreWithCaps(
+            WorkerTask, "playback", kWorkerStackBytes, nullptr,
+            followup_task_config::kPriorityRecordCapture, &s_worker_task,
+            followup_task_config::kAppCore, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (created != pdPASS) {
+            s_worker_task = nullptr;
+            ESP_LOGW(kTag, "Failed to create playback worker (largest internal block=%u)",
+                     static_cast<unsigned>(heap_caps_get_largest_free_block(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+            return false;
+        }
+    }
+    s_worker_job = std::move(job);
+    s_worker_busy = true;
+    xTaskNotifyGive(s_worker_task);
+    return true;
 }
 
 }  // namespace playback_service

@@ -1593,6 +1593,24 @@ esp_err_t EnterLightSleep()
     return ESP_OK;
 }
 
+esp_err_t PrepareForPowerOff()
+{
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    std::lock_guard<std::mutex> lock(s_panel_mutex);
+    EpaperPanel& panel = Panel();
+    panel.Clear(true);
+    {
+        RefreshBusyGuard refresh_busy;
+        ESP_RETURN_ON_ERROR(panel.RefreshFullBase(), kTag, "power-off blank refresh failed");
+    }
+    LogMetrics(panel.metrics());
+    ESP_RETURN_ON_ERROR(SleepPanelLocked("power off"), kTag, "power-off panel sleep failed");
+    return ESP_OK;
+}
+
 esp_err_t WakeDisplay()
 {
     if (!s_initialized) {

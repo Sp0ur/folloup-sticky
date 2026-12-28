@@ -57,6 +57,10 @@ public:
     void ClearIrqStatus();
     uint64_t GetIrqStatus();
     void PowerOff();
+    // Logs why the PMIC last powered on and off, plus the raw power-key config. The reasons
+    // stay latched while a battery is attached, so a failed start on battery can be read back
+    // after plugging in USB.
+    void LogPowerDiagnostics(const char* when);
     int GetInterruptLevel() const;
     void SetInterruptCallback(InterruptCallback callback);
 

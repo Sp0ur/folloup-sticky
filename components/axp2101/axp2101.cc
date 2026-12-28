@@ -135,6 +135,29 @@ void Axp2101::PowerOff() {
     shutdown();
 }
 
+void Axp2101::LogPowerDiagnostics(const char* when) {
+    const int on = readRegister(XPOWERS_AXP2101_PWRON_STATUS);
+    const int off = readRegister(XPOWERS_AXP2101_PWROFF_STATUS);
+    if (on < 0 || off < 0) {
+        ESP_LOGW(kTag, "Power diagnostics (%s): status read failed", when);
+        return;
+    }
+    ESP_LOGI(kTag, "Power diagnostics (%s): on=0x%02X [%s%s%s%s%s%s] off=0x%02X [%s%s%s%s%s%s%s%s]",
+             when, on,
+             (on & 0x01) != 0 ? " pwr_key" : "", (on & 0x02) != 0 ? " irq_low" : "",
+             (on & 0x04) != 0 ? " vbus_insert" : "", (on & 0x08) != 0 ? " battery_charged" : "",
+             (on & 0x10) != 0 ? " battery_insert" : "", (on & 0x20) != 0 ? " en_mode" : "",
+             off,
+             (off & 0x01) != 0 ? " pwr_pulldown" : "", (off & 0x02) != 0 ? " software" : "",
+             (off & 0x04) != 0 ? " pwr_key_held" : "", (off & 0x08) != 0 ? " vsys_low" : "",
+             (off & 0x10) != 0 ? " vbus_high" : "", (off & 0x20) != 0 ? " dcdc_low" : "",
+             (off & 0x40) != 0 ? " dcdc_high" : "", (off & 0x80) != 0 ? " over_temp" : "");
+    ESP_LOGI(kTag, "Power diagnostics (%s): common=0x%02X off_enable=0x%02X key_timing=0x%02X",
+             when, readRegister(XPOWERS_AXP2101_COMMON_CONFIG) & 0xFF,
+             readRegister(XPOWERS_AXP2101_PWROFF_EN) & 0xFF,
+             readRegister(XPOWERS_AXP2101_IRQ_OFF_ON_LEVEL_CTRL) & 0xFF);
+}
+
 int Axp2101::GetInterruptLevel() const {
     if (interrupt_pin_ == GPIO_NUM_NC) {
         return -1;

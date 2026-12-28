@@ -9,7 +9,7 @@ namespace clip_playback_runtime {
 //
 // playback_service::PlayFile blocks for the length of the clip, and every caller here
 // reaches it from the input-dispatch path (a select-modal submit), which must not stall.
-// This runs it on a short-lived worker and serializes to one clip at a time, so a second
+// This runs it on playback_service's worker and serializes to one clip at a time, so a second
 // request while one is already playing is ignored rather than queued.
 //
 // Returns false if the path is empty, a clip is already playing, or the worker could not

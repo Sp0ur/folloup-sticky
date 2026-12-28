@@ -12,8 +12,10 @@ namespace {
 
 constexpr const char* kTag = "ButtonService";
 // Tap ceiling: a press shorter than this is a click, and two inside the window are a
-// double-click. Shared by every key.
+// double-click. ACTION gets a wider window because its double-click starts a hands-free
+// recording and has to be easy to hit; the cost is that its single click lands 70ms later.
 constexpr uint16_t kShortPressMs = 180;
+constexpr uint16_t kActionShortPressMs = 250;
 // Per-key hold thresholds, matching the reference firmware's NavigationSwitch:
 //   - ACTION: 500ms, the hold-to-record latency. Well clear of the tap ceiling so a
 //     normal click can never start a recording by accident.
@@ -28,14 +30,18 @@ struct ButtonContext {
     ButtonId id = ButtonId::kAction;
     gpio_num_t gpio = GPIO_NUM_NC;
     uint16_t long_press_ms = 0;
+    uint16_t short_press_ms = kShortPressMs;
     button_handle_t handle = nullptr;
 };
 
 ButtonContext s_buttons[] = {
-    {"ACTION", ButtonId::kAction, WAVESHARE_BUTTON_ACTION_PIN, kActionLongPressMs, nullptr},
-    {"UP", ButtonId::kUp, WAVESHARE_BUTTON_UP_PIN, kNavigationLongPressMs, nullptr},
-    {"FN", ButtonId::kFunction, WAVESHARE_BUTTON_FUNCTION_PIN, kFunctionLongPressMs, nullptr},
-    {"DOWN", ButtonId::kDown, WAVESHARE_BUTTON_DOWN_PIN, kNavigationLongPressMs, nullptr},
+    {"ACTION", ButtonId::kAction, WAVESHARE_BUTTON_ACTION_PIN, kActionLongPressMs,
+     kActionShortPressMs, nullptr},
+    {"UP", ButtonId::kUp, WAVESHARE_BUTTON_UP_PIN, kNavigationLongPressMs, kShortPressMs, nullptr},
+    {"FN", ButtonId::kFunction, WAVESHARE_BUTTON_FUNCTION_PIN, kFunctionLongPressMs,
+     kShortPressMs, nullptr},
+    {"DOWN", ButtonId::kDown, WAVESHARE_BUTTON_DOWN_PIN, kNavigationLongPressMs, kShortPressMs,
+     nullptr},
 };
 
 bool s_initialized = false;
@@ -145,7 +151,7 @@ esp_err_t CreateButton(ButtonContext* context)
 
     button_config_t button_config = {};
     button_config.long_press_time = context->long_press_ms;
-    button_config.short_press_time = kShortPressMs;
+    button_config.short_press_time = context->short_press_ms;
 
     button_gpio_config_t gpio_config = {};
     gpio_config.gpio_num = context->gpio;

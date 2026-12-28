@@ -2,6 +2,7 @@
 #define PLAYBACK_SERVICE_H_
 
 #include <cstdint>
+#include <functional>
 
 #include "esp_err.h"
 #include "recording_service.h"
@@ -30,6 +31,15 @@ esp_err_t PlayFile(const char* path);
 // card. Blocks like PlayFile, and returns ESP_ERR_INVALID_STATE if the codec is
 // unavailable or playback is already running.
 esp_err_t PlayClip(const recording_service::RecordedClipPtr& clip);
+
+// Runs `job` on the shared playback worker, for callers that must not block on PlayFile or
+// PlayClip. One job at a time: returns false, without queueing, if one is still running or
+// the worker could not be created.
+//
+// The worker's stack is in PSRAM because internal RAM is too tight at runtime to find one
+// per clip. Jobs must therefore never write flash (NVS, OTA, partitions): PSRAM is
+// unreachable while the flash cache is off.
+bool RunOnWorker(std::function<void()> job);
 
 }  // namespace playback_service
 
