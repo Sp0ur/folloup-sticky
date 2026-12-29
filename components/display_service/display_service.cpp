@@ -554,7 +554,7 @@ esp_err_t RefreshForMode(EpaperPanel& panel, RefreshMode refresh_mode)
              static_cast<int>(s_current_screen.load(std::memory_order_relaxed)));
     switch (refresh_mode) {
         case RefreshMode::kFull:
-            return panel.RefreshFullBase();
+            return panel.RefreshSinglePass();
         case RefreshMode::kFast:
             return panel.RefreshFastBase();
         case RefreshMode::kPartial:

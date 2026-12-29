@@ -184,6 +184,7 @@ components/
   sd_card/
   storage_service/
   summary_service/
+  background_worker/
   system_sound_service/
   task_config/
   timezone_service/
@@ -779,9 +780,10 @@ On single-core builds, the shared task config maps the app core back to CPU0.
 | `sleep_motion` | `device_sleep_runtime` | 3 | CPU1 | 200 ms IMU polling and motion/stillness classification. |
 | `wifi_transition` | `wifi_service` | 3 | CPU0 | Wi-Fi station/AP/stop/disconnect transitions. |
 | `wifi_callbacks` | `wifi_service` | 3 | CPU0 | App-facing Wi-Fi event delivery outside ESP event callbacks. |
-| `storage_service` | `storage_service` | 2 | CPU1 | Long-running SD operations such as format. |
+| `storage_service` | `storage_service` | 2 | CPU1 | Long-running SD operations such as format, archive rescans, and flash writes handed over by tasks with PSRAM stacks (`storage_service::RunOnWorker`). |
 | `timezone_sync` | `timezone_service` | 2 | CPU0 | SNTP sync, system-time update, and RTC writeback. |
 | `playback` | `playback_service` | 5 | CPU1 | Long-lived worker that streams clips to the codec. PSRAM stack, so its jobs must not write flash. |
+| `background` | `background_worker` | 2 | CPU0 | Runs Gemini authentication, transcription, summaries, and re-transcription one at a time. PSRAM stack, so its jobs must not touch flash or NVS. |
 
 The mapping intentionally keeps long-running SD work below input and audio
 capture. Future tasks should be added to `task_config` first, with a short
@@ -1253,8 +1255,14 @@ retained shadow and, only if something changed, drives a whole-screen partial vi
 `RefreshPartialFullScreen()`. The differential waveform physically moves only the
 pixels that differ, so a whole-screen partial still updates just the changed element
 with no flash. If partial refresh is requested before a base image exists, after
-sleep/timeout, or after the partial-refresh limit, the driver falls back to
-`RefreshFullBase()`.
+sleep/timeout, the driver falls back to `RefreshFullBase()`. At the partial-refresh
+limit it calls `RefreshSinglePass()` instead.
+
+`RefreshFullBase()` flashes the whole screen black and white several times, which is
+uncomfortable to look at, so it is not used for routine redraws. `RefreshSinglePass()`
+writes the inverse of the new frame as the "old" image, so the differential waveform
+drives every pixel to its final colour in one pass. It falls back to `RefreshFullBase()`
+when there is no base image and after 40 passes in a row.
 
 > **Windowed / region partial refresh is NOT supported on this SSD1677 (GDEM0397T81)
 > panel.** The master activation drives the *whole* panel from the `0x24` plane — the
@@ -1354,8 +1362,10 @@ Current refresh categories are:
   and the differential waveform moves only the changed pixels — there is no
   windowed/region variant because the panel cannot drive a sub-window (see the driver
   note above)
-- full base refresh: used for explicit full refresh requests, wake recovery, the
-  periodic ghost-clear cadence, and other panel-reset cases
+- single-pass redraw (`RefreshMode::kFull`): screen changes, dismissing large overlays,
+  and the periodic contrast restore. Drives every pixel, without flashing
+- full base refresh (flashes): first paint, wake recovery, power-off blanking, and once
+  after a long run of single passes
 
 The current focus path is:
 

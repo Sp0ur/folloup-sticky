@@ -7,11 +7,9 @@
 #include <string>
 #include <vector>
 
+#include "background_worker.h"
 #include "epaper_ui/vibe_check_page.h"
 #include "esp_log.h"
-#include "followup_task_config.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "overlay_runtime.h"
 #include "page_navigation/page_focus_projection.h"
 #include "project_assets.h"
@@ -29,22 +27,11 @@ std::mutex s_mutex;
 VibeCheckPageCoordinator s_coordinator = {};
 int32_t s_interaction_generation = 1;
 
-// Re-transcribe runs on its own short-lived worker: loading the WAV back into memory and
+// Re-transcribe runs on background_worker: loading the WAV back into memory and
 // starting the transcription pipeline is far too heavy for the small-stack input task that
 // dispatches the tap/press (it overflows the touch task). The flag serializes it to one at a
 // time; BeginArchivedTranscription also refuses to start over an in-flight request.
-constexpr uint32_t kTranscribeWorkerStackWords = 8192;
 std::atomic<bool> s_transcribe_worker_active{false};
-
-void TranscribeWorker(void* arg)
-{
-    std::unique_ptr<std::string> recording_id(static_cast<std::string*>(arg));
-    if (recording_id != nullptr) {
-        (void)recording_session_service::BeginArchivedTranscription(*recording_id);
-    }
-    s_transcribe_worker_active.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
-}
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -337,7 +324,7 @@ void TranscribeCurrentIdea()
         return;
     }
 
-    // Kick off on a dedicated worker (never on the input task that dispatched us): loading the
+    // Kick off on background_worker (never on the input task that dispatched us): loading the
     // WAV and starting transcription is too stack-heavy for the touch task. The worker reuses the
     // live transcription pipeline, so the same toasts fire and the transcript is saved to SD;
     // app_shell re-syncs this page on completion so the card shows the result.
@@ -346,12 +333,10 @@ void TranscribeCurrentIdea()
                                                             std::memory_order_acq_rel)) {
         return;  // a re-transcribe is already running
     }
-    auto* recording_id_arg = new std::string(std::move(recording_id));
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        TranscribeWorker, "vibe_txcribe", kTranscribeWorkerStackWords, recording_id_arg,
-        followup_task_config::kPriorityGemini, nullptr, followup_task_config::kAppCore);
-    if (created != pdPASS) {
-        delete recording_id_arg;
+    if (!background_worker::Post("retranscribe", [recording_id]() {
+            (void)recording_session_service::BeginArchivedTranscription(recording_id);
+            s_transcribe_worker_active.store(false, std::memory_order_release);
+        })) {
         s_transcribe_worker_active.store(false, std::memory_order_release);
         ESP_LOGW(kTag, "Failed to start transcribe worker");
     }

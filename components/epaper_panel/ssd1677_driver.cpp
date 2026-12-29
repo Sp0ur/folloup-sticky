@@ -12,9 +12,13 @@ namespace {
 
 constexpr const char* kTag = "Ssd1677";
 // Consecutive differential updates before the panel is re-driven in full. 20 was long
-// enough for the fade to become obvious; the flush is now on the fast waveform, so a
+// enough for the fade to become obvious; the flush is a single flash-free pass, so a
 // tighter budget costs little.
 constexpr int kMaxPartialRefreshesBeforeFlush = 8;
+// Single-pass redraws before one flashing full refresh. The single pass pushes pixels one
+// way only, so the balanced mode-1 waveform still has to run now and then. Waking from
+// display sleep runs it too and resets this, so in normal use the limit is rarely reached.
+constexpr int kMaxSinglePassesBeforeFull = 40;
 // Display Update Control 2 (0x22) sequences, matching the `followup` esp-epaper driver
 // that is proven on this panel: 0xF7 drives the mode-1 full waveform, 0xFF the mode-2
 // differential waveform used for partials.
@@ -241,6 +245,7 @@ esp_err_t EpaperPanel::RefreshFullBaseInternal(bool fast)
     base_image_initialized_ = true;
     wake_refresh_pending_ = false;
     partial_refresh_count_ = 0;
+    single_pass_count_ = 0;
     state_ = EpaperPanelState::kActive;
     return ESP_OK;
 }
@@ -250,10 +255,10 @@ esp_err_t EpaperPanel::RefreshPartialFullScreen()
     // A differential update only drives pixels where 0x24 != 0x26, so everything that did
     // not change gets no drive at all and its contrast decays -- the screen goes visibly
     // lighter across a run of partials. Periodically re-drive every pixel to restore it.
-    // Use the mode-1 full waveform, not the fast one: fast flashes but settles at lower
-    // contrast on this panel, so it cannot be used to restore a faded screen.
+    // RefreshSinglePass does that without flashing. Not the fast OTP waveform: it flashes
+    // and settles at lower contrast on this panel, so it cannot restore a faded screen.
     if (!CanPartialRefresh(kMaxPartialRefreshesBeforeFlush)) {
-        return RefreshFullBase();
+        return RefreshSinglePass();
     }
     if (framebuffer_ == nullptr || previous_framebuffer_ == nullptr) {
         return ESP_ERR_INVALID_STATE;
@@ -271,6 +276,39 @@ esp_err_t EpaperPanel::RefreshPartialFullScreen()
     // RAM addressing matches DisplayFullBase: data-entry mode 0x01 decrements Y from a
     // top-corner cursor, so framebuffer row r lands on gate line (height-1-r). The window
     // spans the whole panel: X [0, width-1], Y [height-1, 0], cursor at (0, height-1).
+    ESP_RETURN_ON_ERROR(DriveDifferential(), kTag, "partial refresh failed");
+    ++partial_refresh_count_;
+    return ESP_OK;
+}
+
+esp_err_t EpaperPanel::RefreshSinglePass()
+{
+    if (RequiresBaseRefresh() || single_pass_count_ >= kMaxSinglePassesBeforeFull) {
+        return RefreshFullBase();
+    }
+    if (framebuffer_ == nullptr || previous_framebuffer_ == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Claim the old image was the exact inverse of the new one. Every pixel then counts as
+    // changed and is driven to its final colour, including those already showing it.
+    for (int i = 0; i < config_.buffer_len; ++i) {
+        previous_framebuffer_[i] = static_cast<uint8_t>(~framebuffer_[i]);
+    }
+    const esp_err_t err = DriveDifferential();
+    if (err != ESP_OK) {
+        // The shadow no longer describes the glass, so the next refresh must be a full one.
+        base_image_initialized_ = false;
+        return err;
+    }
+    partial_refresh_count_ = 0;
+    ++single_pass_count_;
+    return ESP_OK;
+}
+
+// Drives the panel once from previous_framebuffer_ to framebuffer_ over the whole screen.
+esp_err_t EpaperPanel::DriveDifferential()
+{
     const uint16_t window_x_end = static_cast<uint16_t>(width_ - 1);
     const uint16_t window_y_start = static_cast<uint16_t>(height_ - 1);
 
@@ -296,7 +334,6 @@ esp_err_t EpaperPanel::RefreshPartialFullScreen()
 
     CopyFramebufferToPrevious();
     wake_refresh_pending_ = false;
-    ++partial_refresh_count_;
     state_ = EpaperPanelState::kActive;
     return ESP_OK;
 }
@@ -335,5 +372,6 @@ esp_err_t EpaperPanel::Sleep()
     base_image_initialized_ = false;
     wake_refresh_pending_ = false;
     partial_refresh_count_ = 0;
+    single_pass_count_ = 0;
     return ESP_OK;
 }

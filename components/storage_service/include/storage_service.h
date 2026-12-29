@@ -66,6 +66,10 @@ Snapshot GetSnapshot();
 bool GetStorageStats(StorageStats* stats);
 esp_err_t RunWithMountedFilesystem(MountedFilesystemHandler handler, void* context);
 
+// Queues a job on the storage worker, whose stack is in internal RAM. This is where code
+// that may be running on a PSRAM stack sends its flash and NVS writes.
+bool RunOnWorker(void (*job)());
+
 // Re-initialize the SD card after light sleep. The SDMMC card loses its state
 // across a light-sleep cycle, so the cached mount handle is stale on wake and
 // the first read times out (sdmmc 0x107). This forces a
