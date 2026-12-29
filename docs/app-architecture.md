@@ -184,6 +184,7 @@ components/
   sd_card/
   storage_service/
   summary_service/
+  background_worker/
   system_sound_service/
   task_config/
   timezone_service/
@@ -779,9 +780,10 @@ On single-core builds, the shared task config maps the app core back to CPU0.
 | `sleep_motion` | `device_sleep_runtime` | 3 | CPU1 | 200 ms IMU polling and motion/stillness classification. |
 | `wifi_transition` | `wifi_service` | 3 | CPU0 | Wi-Fi station/AP/stop/disconnect transitions. |
 | `wifi_callbacks` | `wifi_service` | 3 | CPU0 | App-facing Wi-Fi event delivery outside ESP event callbacks. |
-| `storage_service` | `storage_service` | 2 | CPU1 | Long-running SD operations such as format. |
+| `storage_service` | `storage_service` | 2 | CPU1 | Long-running SD operations such as format, archive rescans, and flash writes handed over by tasks with PSRAM stacks (`storage_service::RunOnWorker`). |
 | `timezone_sync` | `timezone_service` | 2 | CPU0 | SNTP sync, system-time update, and RTC writeback. |
 | `playback` | `playback_service` | 5 | CPU1 | Long-lived worker that streams clips to the codec. PSRAM stack, so its jobs must not write flash. |
+| `background` | `background_worker` | 2 | CPU0 | Runs Gemini authentication, transcription, summaries, and re-transcription one at a time. PSRAM stack, so its jobs must not touch flash or NVS. |
 
 The mapping intentionally keeps long-running SD work below input and audio
 capture. Future tasks should be added to `task_config` first, with a short

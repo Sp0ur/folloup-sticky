@@ -6,11 +6,9 @@
 #include <mutex>
 #include <string>
 
+#include "background_worker.h"
 #include "epaper_ui/details_page.h"
 #include "esp_log.h"
-#include "followup_task_config.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "page_navigation/page_focus_projection.h"
 #include "playback_service.h"
 #include "recording_archive_service.h"
@@ -27,21 +25,10 @@ DetailsPageCoordinator s_coordinator = {};
 int32_t s_interaction_generation = 1;
 std::atomic<bool> s_pending_back{false};
 
-// Re-transcription runs on a short-lived worker: reloading the WAV and starting the pipeline is far
+// Re-transcription runs on background_worker: reloading the WAV and starting the pipeline is far
 // too stack-heavy for the input/touch task that dispatches the tap. The flag serializes it to one
 // at a time (BeginArchivedTranscription also refuses to start over an in-flight request).
-constexpr uint32_t kTranscribeWorkerStackWords = 8192;
 std::atomic<bool> s_transcribe_worker_active{false};
-
-void TranscribeWorker(void* arg)
-{
-    std::unique_ptr<std::string> recording_id(static_cast<std::string*>(arg));
-    if (recording_id != nullptr) {
-        (void)recording_session_service::BeginArchivedTranscription(*recording_id);
-    }
-    s_transcribe_worker_active.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
-}
 
 // Playback streams the recording's WAV to the codec on playback_service's worker, off the
 // input task.
@@ -276,7 +263,7 @@ void RequestTranscribe()
     if (recording_id.empty()) {
         return;
     }
-    // Serialize to one re-transcription at a time; kick it off on a dedicated worker (never on the
+    // Serialize to one re-transcription at a time; kick it off on background_worker (never on the
     // input task that dispatched us). The worker reuses the live transcription pipeline, so the same
     // toasts fire and the transcript is saved to SD; app_shell re-syncs this page on completion.
     bool expected = false;
@@ -284,12 +271,10 @@ void RequestTranscribe()
                                                             std::memory_order_acq_rel)) {
         return;
     }
-    auto* recording_id_arg = new std::string(std::move(recording_id));
-    const BaseType_t created = xTaskCreatePinnedToCore(
-        TranscribeWorker, "det_txcribe", kTranscribeWorkerStackWords, recording_id_arg,
-        followup_task_config::kPriorityGemini, nullptr, followup_task_config::kAppCore);
-    if (created != pdPASS) {
-        delete recording_id_arg;
+    if (!background_worker::Post("retranscribe", [recording_id]() {
+            (void)recording_session_service::BeginArchivedTranscription(recording_id);
+            s_transcribe_worker_active.store(false, std::memory_order_release);
+        })) {
         s_transcribe_worker_active.store(false, std::memory_order_release);
     }
 }

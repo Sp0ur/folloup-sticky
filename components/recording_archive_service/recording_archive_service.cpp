@@ -1032,6 +1032,34 @@ void SaveSnapshotToNvs(const Snapshot& snapshot)
     nvs_close(handle);
 }
 
+std::atomic<bool> s_persist_pending{false};
+
+void PersistSnapshotJob()
+{
+    // Clear first: a change that lands during the write then queues another one.
+    s_persist_pending.store(false, std::memory_order_release);
+    Snapshot snapshot = {};
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        snapshot = s_snapshot;
+    }
+    SaveSnapshotToNvs(snapshot);
+}
+
+// NVS writes always go through the storage worker, because a scan can be triggered from a
+// task with a PSRAM stack (saving a transcript), where touching flash would crash. The
+// counts are only a boot-time cache, so losing one write is harmless.
+void PersistSnapshotAsync()
+{
+    if (s_persist_pending.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (!storage_service::RunOnWorker(PersistSnapshotJob)) {
+        s_persist_pending.store(false, std::memory_order_release);
+        ESP_LOGW(kTag, "Archive counts not cached: storage worker unavailable");
+    }
+}
+
 // Scan the SD archive and adopt the result. Persists to NVS and notifies subscribers only when
 // the counts actually changed, unless force_notify is set (used after a known mutation).
 bool ScanAndApply(bool force_notify)
@@ -1055,7 +1083,7 @@ bool ScanAndApply(bool force_notify)
         s_snapshot = scanned;
     }
     if (changed) {
-        SaveSnapshotToNvs(scanned);
+        PersistSnapshotAsync();
     }
     if (changed || force_notify) {
         NotifyHandler();
@@ -1063,11 +1091,10 @@ bool ScanAndApply(bool force_notify)
     return err == ESP_OK;
 }
 
-void RefreshWorkerTask(void*)
+void RefreshJob()
 {
     (void)ScanAndApply(false);
     s_refresh_in_flight.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
 }
 
 }  // namespace
@@ -1217,7 +1244,7 @@ void ResetForFormat()
         std::lock_guard<std::mutex> lock(s_mutex);
         s_snapshot = empty;
     }
-    SaveSnapshotToNvs(empty);
+    PersistSnapshotAsync();
     NotifyHandler();
 }
 
@@ -1227,13 +1254,9 @@ void RefreshAsync()
     if (!s_refresh_in_flight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return;  // a reconcile scan is already running
     }
-    const BaseType_t created =
-        xTaskCreatePinnedToCore(RefreshWorkerTask, "arc_refresh", 4096, nullptr,
-                                followup_task_config::kPriorityStorage, nullptr,
-                                followup_task_config::kSystemCore);
-    if (created != pdPASS) {
+    if (!storage_service::RunOnWorker(RefreshJob)) {
         s_refresh_in_flight.store(false, std::memory_order_release);
-        ESP_LOGW(kTag, "Failed to start archive refresh worker");
+        ESP_LOGW(kTag, "Failed to queue archive refresh");
     }
 }
 

@@ -47,6 +47,7 @@ constexpr const char* kDefaultDirectories[] = {
 
 struct QueuedRequest {
     Operation operation = Operation::kNone;
+    void (*job)() = nullptr;  // Set for RunOnWorker requests; operation is then unused.
 };
 
 bool s_initialized = false;
@@ -557,6 +558,11 @@ void StorageWorker(void*)
             continue;
         }
 
+        if (request.job != nullptr) {
+            request.job();
+            continue;
+        }
+
         switch (request.operation) {
             case Operation::kFormatSd:
                 HandleFormatRequest();
@@ -627,6 +633,16 @@ esp_err_t Init()
     DispatchEvent(init_event, init_handler, init_context);
 
     return s_mount_result == ESP_ERR_NOT_FOUND ? ESP_OK : s_mount_result;
+}
+
+bool RunOnWorker(void (*job)())
+{
+    if (job == nullptr || s_request_queue == nullptr) {
+        return false;
+    }
+    QueuedRequest request = {};
+    request.job = job;
+    return xQueueSend(s_request_queue, &request, 0) == pdTRUE;
 }
 
 void SetEventHandler(EventHandler handler, void* context)

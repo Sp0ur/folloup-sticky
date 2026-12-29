@@ -13,14 +13,12 @@
 #include <strings.h>
 #include <utility>
 
+#include "background_worker.h"
 #include "cJSON.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "followup_task_config.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "nvs.h"
 #include "recording_service.h"
 #include "sdkconfig.h"
@@ -40,7 +38,6 @@ constexpr const char* kPortalApiRuntimeGeminiUri = "/api/runtime/gemini";
 constexpr size_t kMaxPortalPayloadLen = 512;
 constexpr int kAuthTimeoutMs = 15000;
 constexpr int kGenerateTimeoutMs = 60000;  // text generation can be slow for large prompts
-constexpr uint32_t kAuthTaskStackWords = 8192;
 
 // Audio transcription (resumable file upload + generateContent-with-fileData).
 constexpr const char* kUploadUrl =
@@ -67,12 +64,6 @@ struct HttpResponse {
     std::string error_code;
     std::string error_message;
     std::string upload_url;  // captured from the x-goog-upload-url header (resumable upload)
-};
-
-struct AuthTaskContext {
-    std::string api_key;
-    std::string model_name;
-    uint32_t generation = 0;
 };
 
 std::mutex s_mutex;
@@ -484,27 +475,6 @@ void CompleteAuthentication(uint32_t generation, const AuthResult& result)
     }
 
     Notify();
-}
-
-void AuthenticationTask(void* arg)
-{
-    std::unique_ptr<AuthTaskContext> context(static_cast<AuthTaskContext*>(arg));
-    if (context == nullptr) {
-        CompleteAuthentication(0, AuthResult{
-            .success = false,
-            .http_status = 0,
-            .model_resource_name = {},
-            .model_display_name = {},
-            .error_code = "task_context_missing",
-            .error_message = "Gemini authentication task context missing",
-        });
-        vTaskDelete(nullptr);
-        return;
-    }
-
-    const AuthResult result = Authenticate(context->api_key, context->model_name);
-    CompleteAuthentication(context->generation, result);
-    vTaskDelete(nullptr);
 }
 
 void MaybeBeginAuthentication()
@@ -1487,8 +1457,6 @@ bool BeginAuthentication()
     std::string api_key_last4;
     uint32_t auth_generation = 0;
     bool missing_api_key = false;
-    bool task_alloc_failed = false;
-    bool task_start_failed = false;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         if (!s_initialized) {
@@ -1537,39 +1505,17 @@ bool BeginAuthentication()
 
     Notify();
 
-    std::unique_ptr<AuthTaskContext> context(new (std::nothrow) AuthTaskContext{
-        .api_key = std::move(api_key),
-        .model_name = std::move(model_name),
-        .generation = auth_generation,
-    });
-    if (context == nullptr) {
-        task_alloc_failed = true;
-    } else {
-        TaskHandle_t task_handle = nullptr;
-        const BaseType_t created = xTaskCreatePinnedToCore(
-            AuthenticationTask,
-            "gemini_auth",
-            kAuthTaskStackWords,
-            context.get(),
-            followup_task_config::kPriorityGemini,
-            &task_handle,
-            followup_task_config::kSystemCore);
-        if (created != pdPASS || task_handle == nullptr) {
-            task_start_failed = true;
-        } else {
-            context.release();
-        }
-    }
-
-    if (task_alloc_failed || task_start_failed) {
+    const bool queued = background_worker::Post(
+        "gemini_auth", [api_key = std::move(api_key), model_name = std::move(model_name),
+                        auth_generation]() {
+            CompleteAuthentication(auth_generation, Authenticate(api_key, model_name));
+        });
+    if (!queued) {
         {
             std::lock_guard<std::mutex> lock(s_mutex);
             s_request_in_flight = false;
             s_last_status_message = "Failed to start Gemini authentication";
-            SetLastErrorLocked(task_alloc_failed ? "task_alloc_failed" : "task_start_failed",
-                               task_alloc_failed
-                                   ? "Failed to allocate Gemini task context"
-                                   : "Failed to start Gemini authentication task");
+            SetLastErrorLocked("task_start_failed", "Failed to queue Gemini authentication");
         }
         Notify();
         return false;
