@@ -56,6 +56,10 @@ public:
     // Full-screen redraw on the panel's fast OTP waveform: quicker than
     // RefreshFullBase, but clears accumulated ghosting less thoroughly.
     esp_err_t RefreshFastBase();
+    // Re-drives every pixel in one pass of the differential waveform: restores contrast and
+    // clears most ghosting without the repeated black/white flashing of RefreshFullBase.
+    // Falls back to RefreshFullBase when the panel has no base image, and periodically.
+    esp_err_t RefreshSinglePass();
     esp_err_t RefreshChangedRegion();
     esp_err_t RefreshPartialFullScreen();
     esp_err_t Sleep();
@@ -87,6 +91,7 @@ private:
     esp_err_t InitFull(bool fast);
     esp_err_t InitPartial();
     esp_err_t DisplayFullBase();
+    esp_err_t DriveDifferential();
     esp_err_t TurnOnDisplay();
     esp_err_t TurnOnDisplayFast();
     esp_err_t TurnOnDisplayPart();
@@ -108,6 +113,7 @@ private:
     bool base_image_initialized_ = false;
     bool wake_refresh_pending_ = false;
     int partial_refresh_count_ = 0;
+    int single_pass_count_ = 0;
     EpaperPanelMetrics metrics_ = {};
 };
 

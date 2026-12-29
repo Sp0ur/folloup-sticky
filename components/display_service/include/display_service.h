@@ -41,10 +41,12 @@ enum class ScreenId {
 
 enum class RefreshMode {
     kPartial,
-    // Full-screen redraw on the panel's fast OTP waveform. Noticeably quicker than kFull
-    // but clears accumulated ghosting less thoroughly, so kFull remains the right choice
-    // for periodic flushes and anything following a long partial run.
+    // Full-screen redraw on the panel's fast OTP waveform. It flashes and settles at lower
+    // contrast than kFull, so nothing uses it by default.
     kFast,
+    // Re-drives every pixel in one flash-free pass (EpaperPanel::RefreshSinglePass). The
+    // driver uses the flashing full waveform instead when it has to: first paint, after
+    // panel sleep, and after a long run of single passes.
     kFull,
 };
 
