@@ -132,15 +132,32 @@ NavigationModel BuildTimePageNavigationModel()
     return model;
 }
 
-NavigationModel BuildDashboardPageNavigationModel()
+NavigationModel BuildDashboardPageNavigationModel(int menu_item_count)
 {
     NavigationModel model = {};
     model.scope = NavigationScope::kDashboard;
 
-    for (int index = 0; index < 5; ++index) {
+    for (int index = 0; index < menu_item_count; ++index) {
         AddItem(model, NavigationItemSection::kDashboardPageMenu,
                 NavigationItemRole::kDashboardMenuItem, index);
     }
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSticky, 4);
+    AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterHome, 0);
+    return model;
+}
+
+NavigationModel BuildMeetingPageNavigationModel()
+{
+    NavigationModel model = {};
+    model.scope = NavigationScope::kMeeting;
+
+    AddItem(model, NavigationItemSection::kMeetingPageControls,
+            NavigationItemRole::kMeetingPageRecordButton, 0);
+    AddItem(model, NavigationItemSection::kMeetingPageControls,
+            NavigationItemRole::kMeetingPageTranscribeToggle, 1);
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterSettings, 1);
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterWifi, 2);
     AddItem(model, NavigationItemSection::kFooter, NavigationItemRole::kFooterTime, 3);

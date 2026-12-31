@@ -23,6 +23,9 @@ inline constexpr UBaseType_t kPrioritySleepMotion = 3;
 inline constexpr UBaseType_t kPriorityWifiTransition = 3;
 inline constexpr UBaseType_t kPriorityWifiCallbacks = 3;
 inline constexpr UBaseType_t kPriorityStorage = 2;
+// Writes meeting audio to SD. Above storage, transcription and page work so they cannot hold
+// it up, below the display and buttons: 16 s of buffer covers a refresh.
+inline constexpr UBaseType_t kPriorityMeeting = 3;
 inline constexpr UBaseType_t kPriorityTimezoneSync = 2;
 inline constexpr UBaseType_t kPriorityGemini = 2;
 // Background battery/RTC telemetry poll. Low priority on purpose: it caches

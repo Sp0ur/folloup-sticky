@@ -4,6 +4,7 @@
 #include "epaper_ui/lock_screen.h"
 #include "epaper_ui/global_footer.h"
 #include "epaper_ui/keyboard.h"
+#include "epaper_ui/meeting_page.h"
 #include "epaper_ui/settings_page.h"
 #include "epaper_ui/card_modal.h"
 #include "epaper_ui/select_modal.h"
@@ -30,6 +31,7 @@ enum class ScreenId {
     kWifi,
     kTime,
     kVibeCheck,
+    kMeeting,
     kSummarize,
     kNotes,
     kTodos,
@@ -96,6 +98,7 @@ esp_err_t SetSettingsPageState(const epaper_ui::SettingsPageState& state);
 esp_err_t SetWifiPageState(const epaper_ui::WifiPageState& state);
 esp_err_t SetTimePageState(const epaper_ui::TimePageState& state);
 esp_err_t SetDashboardPageState(const epaper_ui::DashboardPageState& state);
+esp_err_t SetMeetingPageState(const epaper_ui::MeetingPageState& state);
 esp_err_t SetVibeCheckPageState(const epaper_ui::VibeCheckPageState& state);
 esp_err_t SetSummarizePageState(const epaper_ui::SummarizePageState& state);
 esp_err_t SetNotesPageState(const epaper_ui::NotesPageState& state);

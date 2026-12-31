@@ -53,6 +53,9 @@
 #include "recording_archive_service.h"
 #include "timeline_format.h"
 #include "time_page_runtime.h"
+#include "home_menu.h"
+#include "meeting_page_runtime.h"
+#include "meeting_service.h"
 #include "vibe_check_page_runtime.h"
 #include "wifi_page_runtime.h"
 
@@ -66,6 +69,7 @@ constexpr uint32_t kAutoSleepDisplaySleepTimeoutSeconds =
 constexpr uint32_t kAutoSleepLightSleepTimeoutSeconds =
     CONFIG_FOLLOWUP_AUTO_SLEEP_LIGHT_SLEEP_TIMEOUT_SECONDS;
 constexpr uint32_t kShutdownTaskStackWords = 3072;
+constexpr uint32_t kMeetingSaveTimeoutMs = 20000;
 constexpr TickType_t kPowerButtonReleaseSettleDelay = pdMS_TO_TICKS(500);
 // How long to wait for the rails to drop before concluding USB is keeping the board up.
 constexpr TickType_t kPowerOffGraceDelay = pdMS_TO_TICKS(1000);
@@ -243,6 +247,17 @@ esp_err_t ShowSettingsScreen(display_service::RefreshMode refresh_mode)
     }
     return display_service::SetCurrentScreen(display_service::ScreenId::kSettings, refresh_mode,
                                              "show_settings_screen");
+}
+
+esp_err_t ShowMeetingScreen(display_service::RefreshMode refresh_mode)
+{
+    SyncStatusBarState("show_meeting_screen");
+    page_input_runtime::ResetFocusForScreen(display_service::ScreenId::kMeeting);
+    footer_runtime::SetLayoutState(FooterLayoutForScreen(display_service::ScreenId::kMeeting));
+    (void)footer_runtime::UpdateDisplayState();
+    (void)meeting_page_runtime::UpdateDisplayState();
+    return display_service::SetCurrentScreen(display_service::ScreenId::kMeeting, refresh_mode,
+                                             "show_meeting_screen");
 }
 
 esp_err_t ShowVibeCheckScreen(display_service::RefreshMode refresh_mode)
@@ -671,46 +686,39 @@ app_interaction::InputResult HandleFooterActivate(footer_runtime::FooterFocusIte
     return result;
 }
 
-// Routes a dashboard menu tap/press to its page. Returns false for items whose destination
-// page does not exist yet, letting dashboard_page_runtime fall back to its "coming soon" toast.
-bool HandleDashboardMenuItem(int menu_index, void*)
+// Adapts a ShowXScreen function to a home menu entry.
+template <esp_err_t (*Show)(display_service::RefreshMode)>
+void OpenHomeApp()
 {
-    if (menu_index == static_cast<int>(epaper_ui::DashboardMenuItem::kVibeCheck)) {
-        const esp_err_t err = ShowVibeCheckScreen(display_service::RefreshMode::kFull);
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Show vibe check screen failed: %s", esp_err_to_name(err));
-        }
-        return true;
+    const esp_err_t err = Show(display_service::RefreshMode::kFull);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "Open app from the home menu failed: %s", esp_err_to_name(err));
     }
-    if (menu_index == static_cast<int>(epaper_ui::DashboardMenuItem::kSummarize)) {
-        const esp_err_t err = ShowSummarizeScreen(display_service::RefreshMode::kFull);
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Show summarize screen failed: %s", esp_err_to_name(err));
-        }
-        return true;
-    }
-    if (menu_index == static_cast<int>(epaper_ui::DashboardMenuItem::kNotes)) {
-        const esp_err_t err = ShowNotesScreen(display_service::RefreshMode::kFull);
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Show notes screen failed: %s", esp_err_to_name(err));
-        }
-        return true;
-    }
-    if (menu_index == static_cast<int>(epaper_ui::DashboardMenuItem::kTodos)) {
-        const esp_err_t err = ShowTodosScreen(display_service::RefreshMode::kFull);
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Show todos screen failed: %s", esp_err_to_name(err));
-        }
-        return true;
-    }
-    if (menu_index == static_cast<int>(epaper_ui::DashboardMenuItem::kFollowUp)) {
-        const esp_err_t err = ShowFollowUpScreen(display_service::RefreshMode::kFull);
-        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(kTag, "Show follow-up screen failed: %s", esp_err_to_name(err));
-        }
-        return true;
-    }
-    return false;
+}
+
+std::string CountBadge(int count)
+{
+    return count > 0 ? std::to_string(count) : std::string();
+}
+
+// The home menu, top to bottom. New apps are added here.
+void RegisterHomeApps()
+{
+    using Archive = recording_archive_service::Snapshot;
+    home_menu::Register({"Meeting", &OpenHomeApp<&ShowMeetingScreen>, [](const Archive&) {
+                             return std::string(meeting_service::IsActive() ? "REC" : "");
+                         }});
+    home_menu::Register(
+        {"Follow up", &OpenHomeApp<&ShowFollowUpScreen>,
+         [](const Archive& archive) { return CountBadge(archive.follow_up_recording_count); }});
+    home_menu::Register({"Summarize", &OpenHomeApp<&ShowSummarizeScreen>});
+    home_menu::Register({"Vibe check", &OpenHomeApp<&ShowVibeCheckScreen>});
+    home_menu::Register(
+        {"Notes", &OpenHomeApp<&ShowNotesScreen>,
+         [](const Archive& archive) { return CountBadge(archive.notes_recording_count); }});
+    home_menu::Register(
+        {"Todos", &OpenHomeApp<&ShowTodosScreen>,
+         [](const Archive& archive) { return CountBadge(archive.todo_recording_count); }});
 }
 
 void ConfirmPendingOtaImage()
@@ -789,13 +797,21 @@ recording_session_service::Context BuildRecordingSessionContext()
     return context;
 }
 
-epaper_ui::SelectModalState BuildRecordingTagSelectModalState()
+epaper_ui::SelectModalState BuildRecordingTagSelectModalState(bool transcribe,
+                                                              bool focus_transcribe)
 {
     epaper_ui::SelectModalState state = {};
     state.visible = true;
     state.title_text = "Save recording as";
     state.selected_index = 0;
     for (const auto& option : recording_session_service::TagOptions()) {
+        if (option.is_transcribe_toggle) {
+            if (focus_transcribe) {
+                state.selected_index = static_cast<int>(state.items.size());
+            }
+            state.items.push_back({transcribe ? "Transcribe: on" : "Transcribe: off"});
+            continue;
+        }
         state.items.push_back({
             .label_text = std::string(option.label_text),
         });
@@ -844,32 +860,109 @@ void HandleRecordingEvent(const recording_service::Event& event, void*)
     }
 }
 
+// Transcription runs in the background, so it only speaks up when there is something to know,
+// and never over a memo in progress or the lock screen.
 void HandleTranscriptionEvent(const transcription_service::Event& event, void*)
 {
-    ESP_LOGI(kTag,
-             "Transcription intent: ready=%d in_flight=%d http=%d status=%s error=%s chars=%u",
-             event.snapshot.provider_ready ? 1 : 0,
-             event.snapshot.request_in_flight ? 1 : 0,
-             event.snapshot.last_http_status,
-             event.snapshot.last_status_message.empty()
-                 ? "<none>"
-                 : event.snapshot.last_status_message.c_str(),
-             event.snapshot.last_error_code.empty()
-                 ? "<none>"
-                 : event.snapshot.last_error_code.c_str(),
-             static_cast<unsigned>(event.snapshot.last_transcript.size()));
-    recording_session_service::HandleTranscriptionEvent(event);
+    ESP_LOGI(kTag, "Transcription intent: type=%d id=%s error=%s", static_cast<int>(event.type),
+             event.recording_id.c_str(),
+             event.error_code.empty() ? "<none>" : event.error_code.c_str());
+
+    epaper_ui::ToastState toast = {};
+    switch (event.type) {
+        case transcription_service::EventType::kCompleted:
+            toast = BuildToast("Transcript saved to SD", EmbeddedIconId::kFileTranscript);
+            break;
+        case transcription_service::EventType::kFailed:
+            toast = BuildToast(event.error_code == "no_speech" ? "No speech to transcribe"
+                                                               : "Transcription failed",
+                               EmbeddedIconId::kClose);
+            break;
+        case transcription_service::EventType::kDeferred: {
+            // Retries are automatic, so mention the quota once per recording, not every time.
+            // Only the transcription job calls this handler, so the static needs no lock.
+            static std::string s_quota_notified_id;
+            if (event.error_code != "RESOURCE_EXHAUSTED" ||
+                s_quota_notified_id == event.recording_id) {
+                return;
+            }
+            s_quota_notified_id = event.recording_id;
+            toast = BuildToast("Gemini quota reached, will retry", EmbeddedIconId::kClose);
+            break;
+        }
+        case transcription_service::EventType::kStarted:
+        default:
+            return;
+    }
+
+    const recording_session_service::Phase phase = recording_session_service::GetSnapshot().phase;
+    if (lock_screen_runtime::IsActive() ||
+        (phase != recording_session_service::Phase::kIdle &&
+         phase != recording_session_service::Phase::kComplete &&
+         phase != recording_session_service::Phase::kFailed)) {
+        return;
+    }
+    const esp_err_t err = overlay_runtime::ShowToastForDuration(toast, 2500);
+    FlushOverlayFeedback();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        ESP_LOGW(kTag, "Show transcription toast failed: %s", esp_err_to_name(err));
+    }
+}
+
+void HandleMeetingEvent(const meeting_service::Snapshot& meeting, void*)
+{
+    if (ScreenActiveForRefresh(display_service::ScreenId::kMeeting)) {
+        // Region scope drives only the digits that changed.
+        (void)meeting_page_runtime::UpdateDisplayStateAndRequestRefresh({
+            .refresh_mode = display_service::RefreshMode::kPartial,
+            .scope = display_service::RefreshScope::kRegion,
+        });
+    }
+
+    // Only the meeting task calls this handler.
+    static meeting_service::State s_last_state = meeting_service::State::kIdle;
+    if (meeting.state == s_last_state) {
+        return;
+    }
+    s_last_state = meeting.state;
+    ESP_LOGI(kTag, "Meeting intent: state=%d saved=%d error=%d lost_ms=%lu",
+             static_cast<int>(meeting.state), meeting.saved ? 1 : 0,
+             static_cast<int>(meeting.error), static_cast<unsigned long>(meeting.lost_ms));
+    (void)footer_runtime::UpdateDisplayStateAndRequestRefresh(
+        display_service::RefreshMode::kPartial);
+    if (ScreenActiveForRefresh(display_service::ScreenId::kHome)) {
+        (void)dashboard_page_runtime::SyncFromService(true);  // The REC badge.
+    }
+    if (meeting.state != meeting_service::State::kIdle) {
+        return;
+    }
+
+    const char* text = "Meeting saved";
+    EmbeddedIconId icon = EmbeddedIconId::kClose;
+    if (meeting.error == meeting_service::Error::kNoCard) {
+        text = "Can't record: check the SD card";
+    } else if (meeting.error == meeting_service::Error::kRecorder) {
+        text = "Can't record: microphone unavailable";
+    } else if (meeting.error == meeting_service::Error::kCardStopped) {
+        text = "SD card problem: meeting cut short";
+    } else if (meeting.lost_ms > 0) {
+        text = "Meeting saved, with some audio missing";
+    } else {
+        icon = EmbeddedIconId::kCheck;
+    }
+    (void)overlay_runtime::ShowToastForDuration(BuildToast(text, icon), 3000);
+    FlushOverlayFeedback();
+    transcription_service::Kick();
 }
 
 void HandleRecordingSessionEvent(const recording_session_service::Event& event, void*)
 {
     ESP_LOGI(kTag,
-             "Recording session: phase=%s allowed=%d clip_saved=%d transcript_saved=%d in_flight=%d status=%s error=%s",
+             "Recording session: phase=%s allowed=%d clip_saved=%d transcribe=%d status=%s error=%s",
              recording_session_service::PhaseName(event.snapshot.phase),
              event.snapshot.allowed ? 1 : 0,
              event.snapshot.clip_saved ? 1 : 0,
-             event.snapshot.transcript_saved ? 1 : 0,
-             event.snapshot.request_in_flight ? 1 : 0,
+             event.snapshot.transcribe ? 1 : 0,
              event.snapshot.last_status_message.empty()
                  ? "<none>"
                  : event.snapshot.last_status_message.c_str(),
@@ -878,12 +971,16 @@ void HandleRecordingSessionEvent(const recording_session_service::Event& event, 
                  : event.snapshot.last_error_code.c_str());
 
     bool should_emit_feedback = false;
+    bool menu_was_open = false;
     {
         std::lock_guard<std::mutex> lock(s_recording_session_feedback_mutex);
         should_emit_feedback =
             event.snapshot.phase != s_last_recording_session_feedback_phase ||
             event.snapshot.last_status_message != s_last_recording_session_feedback_status;
         if (should_emit_feedback) {
+            // Asked for the menu again: the transcription choice was flipped.
+            menu_was_open = s_last_recording_session_feedback_phase ==
+                            recording_session_service::Phase::kAwaitingTagSelection;
             s_last_recording_session_feedback_phase = event.snapshot.phase;
             s_last_recording_session_feedback_status = event.snapshot.last_status_message;
         }
@@ -896,47 +993,25 @@ void HandleRecordingSessionEvent(const recording_session_service::Event& event, 
         case recording_session_service::Phase::kAwaitingTagSelection: {
             time_page_runtime::ClearPendingSelectModal();
             const esp_err_t err =
-                overlay_runtime::ShowSelectModal(BuildRecordingTagSelectModalState());
+                overlay_runtime::ShowSelectModal(BuildRecordingTagSelectModalState(
+                    event.snapshot.transcribe, menu_was_open));
             FlushOverlayFeedback();
             if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
                 ESP_LOGW(kTag, "Show recording select modal failed: %s", esp_err_to_name(err));
             }
             break;
         }
-        case recording_session_service::Phase::kTranscribing: {
-            const esp_err_t err = overlay_runtime::ShowToast(
-                BuildToast("Transcribing recording...", EmbeddedIconId::kTranscribe));
-            FlushOverlayFeedback();
-            if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-                ESP_LOGW(kTag, "Show transcription toast failed: %s", esp_err_to_name(err));
-            }
-            break;
-        }
         case recording_session_service::Phase::kComplete: {
-            epaper_ui::ToastState toast = {};
-            if (event.snapshot.transcript_saved) {
-                toast = BuildToast("Transcript saved to SD", EmbeddedIconId::kFileTranscript);
-            } else if (!event.snapshot.last_error_code.empty()) {
-                // Transcription was attempted but failed. Surface it as a failure (the recording
-                // itself is still on SD) with a specific message for a quota/rate-limit error.
-                const bool quota_exceeded =
-                    event.snapshot.last_error_code == "RESOURCE_EXHAUSTED";
-                toast = BuildToast(quota_exceeded ? "Gemini quota exceeded" : "Transcription failed",
-                                   EmbeddedIconId::kClose);
-            } else if (event.snapshot.clip_saved) {
-                toast = BuildToast("Recording saved to SD", EmbeddedIconId::kCheck);
-            } else {
-                toast = BuildToast(event.snapshot.last_status_message.c_str(), EmbeddedIconId::kClose);
-            }
+            const epaper_ui::ToastState toast =
+                BuildToast(event.snapshot.last_status_message.c_str(),
+                           event.snapshot.clip_saved ? EmbeddedIconId::kCheck
+                                                     : EmbeddedIconId::kClose);
             const esp_err_t err = overlay_runtime::ShowToastForDuration(toast, 2500);
             FlushOverlayFeedback();
             if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
                 ESP_LOGW(kTag, "Show recording completion toast failed: %s",
                          esp_err_to_name(err));
             }
-            // A saved transcript flips the recording's has_transcript flag, which fires an archive
-            // event; HandleRecordingArchiveEvent re-syncs whichever page is on screen (so the card
-            // swaps "audio only" for the transcript). No page-specific reload is needed here.
             break;
         }
         case recording_session_service::Phase::kFailed: {
@@ -1180,6 +1255,7 @@ void HandleGeminiEvent(const gemini_service::Event& event, void*)
     const bool was_ready = s_gemini_ready.exchange(ready, std::memory_order_relaxed);
     if (ready && !was_ready) {
         PlayFeedback(feedback_service::FeedbackEvent::kGeminiConnected);
+        transcription_service::Kick();
     }
 
     const esp_err_t status_bar_err =
@@ -1210,6 +1286,7 @@ void HandleWifiEvent(const wifi_service::Event& event, void*)
     timezone_service::SetNetworkConnected(event.ui_state.connected);
     gemini_service::SetNetworkState(event.ui_state.connected,
                                     event.ui_state.access_point_mode);
+    transcription_service::SetNetworkConnected(event.ui_state.connected);
 
     // Region scope, not screen scope. Wi-Fi events fire during and right after the page
     // transition, and a screen-scope partial re-inits the panel and drives it whatever the
@@ -1464,6 +1541,10 @@ void ShutdownTask(void*)
         ESP_LOGW(kTag, "Shutdown request accepted; waiting for power button release settle");
         PlayFeedback(feedback_service::FeedbackEvent::kShutdown);
         vTaskDelay(kPowerButtonReleaseSettleDelay);
+        // On a timeout the file on the card is still playable, and is tidied up at next start.
+        if (!meeting_service::StopAndWait(kMeetingSaveTimeoutMs)) {
+            ESP_LOGW(kTag, "Meeting did not finish saving before power off");
+        }
         status_bar_runtime::SetShutdownIndicatorVisible(true);
         const esp_err_t status_bar_err = status_bar_runtime::UpdateDisplayStateAndRefreshNow(
             display_service::RefreshMode::kPartial);
@@ -1686,6 +1767,15 @@ void InitTranscriptionService()
     }
 }
 
+void InitMeetingService()
+{
+    meeting_service::SetEventHandler(HandleMeetingEvent, nullptr);
+    const esp_err_t err = meeting_service::Init();
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Meeting service init failed: %s", esp_err_to_name(err));
+    }
+}
+
 void InitRecordingSessionService()
 {
     recording_session_service::SetEventHandler(HandleRecordingSessionEvent, nullptr);
@@ -1698,7 +1788,6 @@ void InitRecordingSessionService()
 void InitFooterRuntime()
 {
     footer_runtime::SetActivateHandler(HandleFooterActivate, nullptr);
-    dashboard_page_runtime::SetMenuItemHandler(HandleDashboardMenuItem, nullptr);
     footer_runtime::SetLayoutState(FooterLayoutForScreen(display_service::ScreenId::kHome));
     footer_runtime::SetProjectionState(
         page_input_runtime::BuildFooterProjectionForScreen(display_service::ScreenId::kHome));
@@ -1772,6 +1861,7 @@ void Run()
     ESP_ERROR_CHECK(power_service::Init());
     power_service::LogDebugStatus();
     InitFeedbackService();
+    RegisterHomeApps();
     // On this board the SD card needs to enter and stay in SPI mode before
     // the shared-bus display path is brought up.
     InitStorageService();
@@ -1790,10 +1880,12 @@ void Run()
     InitDeviceSleepRuntime();
     InitTimezoneService();
     InitRecordingArchiveService();
+    // Before Gemini and Wi-Fi, whose events start the queue.
+    InitTranscriptionService();
     InitGeminiService();
     InitWifiService();
     InitRecordingService();
-    InitTranscriptionService();
+    InitMeetingService();
     InitRecordingSessionService();
     InitFooterRuntime();
     StartShutdownTask();

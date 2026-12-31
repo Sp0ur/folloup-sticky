@@ -297,7 +297,8 @@ input while visible.
 
 Screens (`ScreenId`):
 
-- `kHome` — the dashboard: a focusable menu that opens the feature pages.
+- `kHome` — the dashboard: a focusable, scrolling menu of the registered apps.
+- `kMeeting` — start/stop a meeting recording, elapsed time, transcription choice.
 - `kOnboarding` — a first-boot carousel (Close / Prev / Next). Shown once, gated
   by NVS `app_state`/`onboarded`; re-launchable from Settings → "Manual".
 - `kVibeCheck`, `kSummarize` — AI idea / summary cards.
@@ -721,7 +722,7 @@ cue to the tag menu. The phase machine is:
 
 ```text
 kIdle -> kArmed -> kStartCue -> kRecording -> kStopCue -> kPlayingBack
-      -> kAwaitingTagSelection -> kSaving -> kTranscribing -> kComplete
+      -> kAwaitingTagSelection -> kSaving -> kComplete
 ```
 
 - **kArmed** — `BOOT` press-down arms the recorder.
@@ -744,6 +745,14 @@ kIdle -> kArmed -> kStartCue -> kRecording -> kStopCue -> kPlayingBack
   the take, and the menu's `Discard` option throws away a bad one without it ever
   reaching the SD card. Saving happens in `kSaving`, after a tag is chosen.
 
+  The menu's `Transcribe: on/off` row applies to this take only and reopens the
+  menu; it is on for each new take.
+
+Transcription is not a phase: a saved take is queued (see
+[Transcription queue](#transcription-queue)), so a new memo can start at once.
+While a meeting is recording, the replay is skipped so it does not end up in the
+meeting's audio.
+
 Every route out of `kStopCue` converges on `AdvanceToTagSelection` — playback
 finished, playback could not start, or the stop cue itself failed — so a missing
 or broken cue degrades to "no replay" rather than stranding the session.
@@ -755,6 +764,57 @@ driving a stale transition.
 Auto-sleep is blocked while `playback_service::IsPlaying()`, since neither the
 replay nor the Details page's play action touches recording state and the
 inactivity timer would otherwise keep counting through the clip.
+
+## Meeting Recording
+
+`meeting_service` records audio of any length straight to the SD card. It is
+independent of the memo flow: `recording_service::StartStream` hands it a copy of
+the capture, so hold-`BOOT` memos keep working during a meeting. The Meeting page
+only starts, stops and displays it; leaving the page or locking does not stop it.
+
+- Capture copies samples into a 16 s PSRAM ring. The `meeting` task moves them to
+  the card every 2 s with `wav_file::Append`: samples, sync, then header, sync. The
+  file is a complete WAV after each write, so a power cut costs a few seconds.
+- The archive entry is created at the start with a `<id>.rec` marker and hidden from
+  lists. `FinishStreamRecording` writes the length and removes the marker. A marker
+  found by the boot-time `RefreshAsync` means the recording was cut off: the header
+  is rebuilt from the file size and the recording appears as normal.
+- Writes use `storage_service::RunBackgroundIo`, which holds the card lock briefly but
+  does not mark storage busy. The UI ignores buttons while storage is busy, so
+  `RunWithMountedFilesystem` is only used after repeated failures, to remount.
+- While a meeting is active, auto-sleep, formatting and USB mode are blocked, and
+  shutdown waits for the file to be finished.
+- Elapsed time redraws every 10 s (`kElapsedUpdateMs`) with a region refresh.
+
+## Transcription Queue
+
+The SD card is the queue: each recording's JSON has a `transcription` field (`none`,
+`pending`, `off`, `failed`, `done`). `transcription_service` works through `pending`
+recordings, oldest first, on `background_worker`.
+
+- It runs only with Wi-Fi, an authenticated Gemini, and no meeting in progress. `Kick`
+  starts it, and is called when any of those change or a recording is saved.
+- Audio is read from the card as it uploads. Anything longer than about five minutes is
+  split at the quietest moment near the limit. Finished parts are kept in `<id>.prt`,
+  so a failure or restart resumes with the next part.
+- Connection, account, quota and server errors retry after 1 minute, doubling to 30.
+  A request Gemini rejects is given up on after three attempts (`failed`).
+- Light sleep is blocked while a request runs, not while waiting for Wi-Fi or a retry.
+
+Recordings saved before the queue existed are `none` and are never sent by themselves.
+
+## Home Menu
+
+`main/home_menu` is the list of apps on the home page. To add an app, give it a page and
+add a `home_menu::Register` call to `RegisterHomeApps` in `app_shell.cpp` with a label,
+an open function, and optionally a badge. Focus and scrolling follow from the list.
+
+## Host Tests
+
+`tests/host/run.sh` tests, without a board, the WAV format, the meeting buffer, the menu
+window, and (after ESP-IDF's `export.sh`) the real meeting, archive and transcription
+code with a folder as the card and a fake Gemini. FAT, audio hardware and memory limits
+are not covered. `render_pages.cpp` draws pages to images.
 
 ## Task Mapping
 
@@ -783,6 +843,7 @@ On single-core builds, the shared task config maps the app core back to CPU0.
 | `storage_service` | `storage_service` | 2 | CPU1 | Long-running SD operations such as format, archive rescans, and flash writes handed over by tasks with PSRAM stacks (`storage_service::RunOnWorker`). |
 | `timezone_sync` | `timezone_service` | 2 | CPU0 | SNTP sync, system-time update, and RTC writeback. |
 | `playback` | `playback_service` | 5 | CPU1 | Long-lived worker that streams clips to the codec. PSRAM stack, so its jobs must not write flash. |
+| `meeting` | `meeting_service` | 3 | CPU0 | Writes meeting audio from the PSRAM ring to SD. PSRAM stack, so it must not touch flash. |
 | `background` | `background_worker` | 2 | CPU0 | Runs Gemini authentication, transcription, summaries, and re-transcription one at a time. PSRAM stack, so its jobs must not touch flash or NVS. |
 
 The mapping intentionally keeps long-running SD work below input and audio

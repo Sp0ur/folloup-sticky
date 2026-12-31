@@ -53,6 +53,7 @@ struct QueuedRequest {
 bool s_initialized = false;
 esp_err_t s_mount_result = ESP_ERR_INVALID_STATE;
 std::atomic<bool> s_write_busy = false;
+std::atomic<bool> s_recording_to_card = false;
 QueueHandle_t s_request_queue = nullptr;
 TaskHandle_t s_worker_task = nullptr;
 std::mutex s_state_mutex;
@@ -775,6 +776,27 @@ esp_err_t RunWithMountedFilesystem(MountedFilesystemHandler handler, void* conte
     return err;
 }
 
+esp_err_t RunBackgroundIo(MountedFilesystemHandler handler, void* context)
+{
+    if (handler == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_initialized) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    std::lock_guard<std::mutex> card_lock(s_card_mutex);
+    SdCard& card = Card();
+    if (!card.IsMounted()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    return handler(card.mount_point().c_str(), context);
+}
+
+void SetRecordingToCard(bool active)
+{
+    s_recording_to_card.store(active, std::memory_order_relaxed);
+}
+
 esp_err_t RecoverAfterLightSleep()
 {
     if (!s_initialized) {
@@ -811,6 +833,10 @@ esp_err_t RecoverAfterLightSleep()
 
 esp_err_t RequestFormatSdCard()
 {
+    if (s_recording_to_card.load(std::memory_order_relaxed)) {
+        ESP_LOGW(kTag, "Refused: a recording is being written to the card");
+        return ESP_ERR_INVALID_STATE;
+    }
     Event event = {};
     EventHandler handler = nullptr;
     void* context = nullptr;
@@ -848,6 +874,10 @@ esp_err_t RequestFormatSdCard()
 
 esp_err_t RequestEnterUsbMode()
 {
+    if (s_recording_to_card.load(std::memory_order_relaxed)) {
+        ESP_LOGW(kTag, "Refused: a recording is being written to the card");
+        return ESP_ERR_INVALID_STATE;
+    }
     {
         std::lock_guard<std::mutex> lock(s_state_mutex);
         if (s_snapshot.mode != Mode::kAppMounted) {

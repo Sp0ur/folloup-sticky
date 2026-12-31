@@ -24,6 +24,8 @@
 #include "time_page_interactions.h"
 #include "time_page_runtime.h"
 #include "ui_refresh_runtime.h"
+#include "meeting_page_runtime.h"
+#include "meeting_service.h"
 #include "vibe_check_page_interactions.h"
 #include "vibe_check_page_runtime.h"
 #include "wifi_page_interactions.h"
@@ -32,6 +34,14 @@
 
 namespace page_input_runtime {
 namespace {
+
+void ShowFinishRecordingToast()
+{
+    epaper_ui::ToastState toast = {};
+    toast.visible = true;
+    toast.body_text = "Finish the recording first";
+    (void)overlay_runtime::ShowToastForDuration(toast, 2000);
+}
 
 app_interaction::InputResult MakeConsumedResult(bool play_click_feedback)
 {
@@ -271,6 +281,10 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
         wifi_service::SetAccessPointEnabled(!state.access_point_mode);
     };
     callbacks.show_format_sd_modal = []() {
+        if (meeting_service::IsActive()) {
+            ShowFinishRecordingToast();
+            return;
+        }
         const storage_service::Snapshot snapshot = storage_service::GetSnapshot();
         if (!snapshot.inserted) {
             (void)overlay_runtime::ShowStorageModalNoSdCard();
@@ -287,17 +301,14 @@ ButtonResult ApplySettingsActivateResult(const settings_page_interactions::Activ
         }
         const recording_session_service::Snapshot session =
             recording_session_service::GetSnapshot();
+        if (meeting_service::IsActive()) {
+            ShowFinishRecordingToast();
+            return;
+        }
         if (session.phase != recording_session_service::Phase::kIdle &&
             session.phase != recording_session_service::Phase::kComplete &&
             session.phase != recording_session_service::Phase::kFailed) {
-            (void)overlay_runtime::ShowToastForDuration(
-                []() {
-                    epaper_ui::ToastState toast = {};
-                    toast.visible = true;
-                    toast.body_text = "Finish the recording first";
-                    return toast;
-                }(),
-                2000);
+            ShowFinishRecordingToast();
             return;
         }
         const esp_err_t err = storage_service::RequestEnterUsbMode();
@@ -562,6 +573,57 @@ FocusMoveResult ApplyDashboardMoveResult(const page_actions::FocusMoveOutcome& o
         .apply_page_state = outcome.apply_page_state,
         .sync_footer_projection = outcome.sync_footer_projection,
     });
+    return result;
+}
+
+esp_err_t ApplyMeetingPageAndFooterDisplayState()
+{
+    const esp_err_t page_err = meeting_page_runtime::UpdateDisplayState();
+    const esp_err_t footer_err = footer_runtime::UpdateDisplayState();
+    return page_err != ESP_OK ? page_err : footer_err;
+}
+
+FocusMoveResult ApplyMeetingMoveResult(const page_actions::FocusMoveOutcome& outcome)
+{
+    FocusMoveResult result = {};
+    if (!outcome.handled) {
+        return result;
+    }
+    result.handled = true;
+    result.interaction_result = MakeConsumedResult(outcome.play_navigation_cue);
+    footer_runtime::SetProjectionState(meeting_page_runtime::BuildFooterProjectionState());
+    (void)ui_refresh_runtime::Schedule(ui_refresh_runtime::SurfaceKey::kMeetingPage,
+                                       &ApplyMeetingPageAndFooterDisplayState,
+                                       display_service::RefreshRequest{
+                                           .refresh_mode = display_service::RefreshMode::kPartial,
+                                           .scope = display_service::RefreshScope::kRegion,
+                                       });
+    return result;
+}
+
+ButtonResult HandleMeetingButtonEvent(const button_service::ButtonEventInfo& event)
+{
+    ButtonResult result = {};
+    if (!button_service::IsPrimaryButton(event.button) ||
+        event.event == button_service::ButtonEvent::kDoubleClick) {
+        return result;
+    }
+    if (event.event != button_service::ButtonEvent::kSingleClick) {
+        result.handled = true;
+        result.interaction_result.consumed = true;
+        return result;
+    }
+    const meeting_page_runtime::ActivateResult activation =
+        meeting_page_runtime::ActivateFocusedItem();
+    result.handled = activation.handled;
+    result.footer_item = activation.footer_item;
+    if (activation.handled && activation.footer_item == footer_runtime::FooterFocusItem::kNone) {
+        result.interaction_result = MakeConsumedResult(true);
+        (void)meeting_page_runtime::UpdateDisplayStateAndRequestRefresh({
+            .refresh_mode = display_service::RefreshMode::kPartial,
+            .scope = display_service::RefreshScope::kRegion,
+        });
+    }
     return result;
 }
 
@@ -1546,6 +1608,8 @@ footer_runtime::ProjectionState BuildFooterProjectionForScreen(display_service::
             return time_page_runtime::BuildFooterProjectionState();
         case display_service::ScreenId::kHome:
             return dashboard_page_runtime::BuildFooterProjectionState();
+        case display_service::ScreenId::kMeeting:
+            return meeting_page_runtime::BuildFooterProjectionState();
         case display_service::ScreenId::kVibeCheck:
             return vibe_check_page_runtime::BuildFooterProjectionState();
         case display_service::ScreenId::kSummarize:
@@ -1578,6 +1642,9 @@ void ResetFocusForScreen(display_service::ScreenId screen)
             return;
         case display_service::ScreenId::kHome:
             dashboard_page_runtime::ResetFocus();
+            return;
+        case display_service::ScreenId::kMeeting:
+            meeting_page_runtime::ResetFocus();
             return;
         case display_service::ScreenId::kVibeCheck:
             vibe_check_page_runtime::ResetFocus();
@@ -1617,6 +1684,8 @@ FocusMoveResult MoveFocusForCurrentScreen(int delta, bool page_jump)
             return ApplyTimeMoveResult(time_page_runtime::MoveFocus(delta));
         case display_service::ScreenId::kHome:
             return ApplyDashboardMoveResult(dashboard_page_runtime::MoveFocus(delta));
+        case display_service::ScreenId::kMeeting:
+            return ApplyMeetingMoveResult(meeting_page_runtime::MoveFocus(delta));
         case display_service::ScreenId::kVibeCheck:
             return ApplyVibeCheckMoveResult(vibe_check_page_runtime::MoveFocus(delta));
         case display_service::ScreenId::kSummarize:
@@ -1649,6 +1718,8 @@ ButtonResult HandleButtonEventForScreen(display_service::ScreenId screen,
             return HandleTimeButtonEvent(event);
         case display_service::ScreenId::kHome:
             return HandleDashboardButtonEvent(event);
+        case display_service::ScreenId::kMeeting:
+            return HandleMeetingButtonEvent(event);
         case display_service::ScreenId::kVibeCheck:
             return HandleVibeCheckButtonEvent(event);
         case display_service::ScreenId::kSummarize:

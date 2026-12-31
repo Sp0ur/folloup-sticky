@@ -6,7 +6,7 @@
 #include "dashboard_page_coordinator.h"
 #include "epaper_ui/dashboard_page.h"
 #include "esp_log.h"
-#include "overlay_runtime.h"
+#include "home_menu.h"
 #include "page_navigation/page_focus_projection.h"
 #include "recording_archive_service.h"
 #include "ui_refresh_runtime.h"
@@ -21,8 +21,6 @@ DashboardPageCoordinator s_coordinator = {};
 int32_t s_interaction_generation = 1;
 uint32_t s_last_welcome_period = 0;
 bool s_welcome_period_valid = false;
-MenuItemHandler s_menu_item_handler = nullptr;
-void* s_menu_item_context = nullptr;
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -225,23 +223,13 @@ esp_err_t RefreshWelcomeIfRotated()
     return UpdateDisplayStateAndRequestRefresh(display_service::RefreshMode::kPartial);
 }
 
-void SetMenuItemHandler(MenuItemHandler handler, void* context)
-{
-    s_menu_item_handler = handler;
-    s_menu_item_context = context;
-}
-
 void OpenMenuItem(int menu_index)
 {
-    if (s_menu_item_handler != nullptr && s_menu_item_handler(menu_index, s_menu_item_context)) {
-        return;
+    const std::vector<home_menu::App>& apps = home_menu::Apps();
+    if (menu_index >= 0 && menu_index < static_cast<int>(apps.size()) &&
+        apps[static_cast<size_t>(menu_index)].open != nullptr) {
+        apps[static_cast<size_t>(menu_index)].open();
     }
-    ESP_LOGI(kTag, "Menu item %d (%s) not yet implemented", menu_index,
-             epaper_ui::DashboardMenuItemLabel(menu_index));
-    epaper_ui::ToastState toast = {};
-    toast.visible = true;
-    toast.body_text = "Coming soon";
-    (void)overlay_runtime::ShowToastForDuration(toast, 1500);
 }
 
 }  // namespace dashboard_page_runtime

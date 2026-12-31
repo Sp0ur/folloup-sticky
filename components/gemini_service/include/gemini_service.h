@@ -1,15 +1,13 @@
 #ifndef GEMINI_SERVICE_H_
 #define GEMINI_SERVICE_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "esp_err.h"
 #include "esp_http_server.h"
-
-namespace recording_service {
-class RecordedClip;
-}
 
 namespace gemini_service {
 
@@ -85,6 +83,14 @@ struct TokenCountResult {
     std::string error_message = {};
 };
 
+// 16-bit mono audio pulled in small reads while it uploads, so its length is not limited by
+// memory. `read` returns how many samples it copied; 0 is treated as a failure.
+struct AudioSource {
+    uint32_t sample_rate_hz = 0;
+    uint32_t sample_count = 0;
+    std::function<size_t(uint32_t first_sample, int16_t* out, size_t max_samples)> read = {};
+};
+
 // Result of a synchronous audio transcription (resumable upload + generateContent) call.
 struct TranscriptionResult {
     bool success = false;
@@ -92,9 +98,6 @@ struct TranscriptionResult {
     std::string transcript = {};
     std::string error_code = {};
     std::string error_message = {};
-    uint32_t clip_duration_ms = 0;
-    size_t wav_bytes = 0;
-    uint32_t upload_chunk_count = 0;
     uint64_t upload_elapsed_ms = 0;
     uint64_t total_elapsed_ms = 0;
 };
@@ -115,7 +118,7 @@ std::string GetEffectiveModelName();
 // task). They use the effective API key + model and return the parsed result or an error.
 TextResult GenerateText(const std::string& prompt);
 TokenCountResult CountTokens(const std::string& prompt);
-TranscriptionResult Transcribe(const recording_service::RecordedClip& clip);
+TranscriptionResult Transcribe(const AudioSource& audio);
 bool BeginAuthentication();
 void SetNetworkState(bool connected, bool access_point_mode);
 void RegisterPortalRoutes(httpd_handle_t server);

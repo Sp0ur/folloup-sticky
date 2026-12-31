@@ -7,14 +7,13 @@
 #include <string>
 #include <vector>
 
-#include "background_worker.h"
 #include "epaper_ui/vibe_check_page.h"
 #include "esp_log.h"
 #include "overlay_runtime.h"
 #include "page_navigation/page_focus_projection.h"
 #include "project_assets.h"
 #include "recording_archive_service.h"
-#include "recording_session_service.h"
+#include "transcribe_request.h"
 #include "ui_refresh_runtime.h"
 #include "vibe_check_page_coordinator.h"
 
@@ -26,12 +25,6 @@ constexpr const char* kTag = "VibeCheckPageRuntime";
 std::mutex s_mutex;
 VibeCheckPageCoordinator s_coordinator = {};
 int32_t s_interaction_generation = 1;
-
-// Re-transcribe runs on background_worker: loading the WAV back into memory and
-// starting the transcription pipeline is far too heavy for the small-stack input task that
-// dispatches the tap/press (it overflows the touch task). The flag serializes it to one at a
-// time; BeginArchivedTranscription also refuses to start over an in-flight request.
-std::atomic<bool> s_transcribe_worker_active{false};
 
 void AdvanceInteractionGenerationLocked()
 {
@@ -320,26 +313,7 @@ void TranscribeCurrentIdea()
         std::lock_guard<std::mutex> lock(s_mutex);
         recording_id = s_coordinator.current_recording_id();
     }
-    if (recording_id.empty()) {
-        return;
-    }
-
-    // Kick off on background_worker (never on the input task that dispatched us): loading the
-    // WAV and starting transcription is too stack-heavy for the touch task. The worker reuses the
-    // live transcription pipeline, so the same toasts fire and the transcript is saved to SD;
-    // app_shell re-syncs this page on completion so the card shows the result.
-    bool expected = false;
-    if (!s_transcribe_worker_active.compare_exchange_strong(expected, true,
-                                                            std::memory_order_acq_rel)) {
-        return;  // a re-transcribe is already running
-    }
-    if (!background_worker::Post("retranscribe", [recording_id]() {
-            (void)recording_session_service::BeginArchivedTranscription(recording_id);
-            s_transcribe_worker_active.store(false, std::memory_order_release);
-        })) {
-        s_transcribe_worker_active.store(false, std::memory_order_release);
-        ESP_LOGW(kTag, "Failed to start transcribe worker");
-    }
+    transcribe_request::RequestAsync(recording_id);
 }
 
 }  // namespace vibe_check_page_runtime

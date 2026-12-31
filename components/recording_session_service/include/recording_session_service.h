@@ -10,7 +10,6 @@
 #include "esp_err.h"
 #include "recording_archive_service.h"
 #include "recording_service.h"
-#include "transcription_service.h"
 
 namespace recording_session_service {
 
@@ -26,7 +25,6 @@ enum class Phase : uint8_t {
     kPlayingBack,
     kAwaitingTagSelection,
     kSaving,
-    kTranscribing,
     kComplete,
     kFailed,
 };
@@ -37,7 +35,6 @@ enum class BlockedReason : uint8_t {
     kOverlayVisible,
     kStorageBusy,
     kRecorderUnavailable,
-    kTranscriptionInFlight,
 };
 
 struct Context {
@@ -52,8 +49,7 @@ struct Snapshot {
     Phase phase = Phase::kIdle;
     bool has_clip = false;
     bool clip_saved = false;
-    bool transcript_saved = false;
-    bool request_in_flight = false;
+    bool transcribe = true;  // The user's choice for this take.
     size_t recorded_samples = 0;
     uint32_t duration_ms = 0;
     uint32_t max_recording_ms = 0;
@@ -61,8 +57,6 @@ struct Snapshot {
     recording_service::StopReason stop_reason = recording_service::StopReason::kNone;
     std::string last_saved_recording_id = {};
     std::string last_saved_recording_path = {};
-    std::string last_saved_transcript_path = {};
-    std::string last_transcript = {};
     std::string last_status_message = {};
     std::string last_error_code = {};
     std::string last_error_message = {};
@@ -79,6 +73,8 @@ struct TagOption {
     // archiving it; the `tag` field is unused. Marks intent explicitly so the
     // discard path can't break if the option order changes.
     bool is_discard = false;
+    // When true, selecting this flips Snapshot::transcribe and the menu stays open.
+    bool is_transcribe_toggle = false;
 };
 
 using EventHandler = void (*)(const Event& event, void* context);
@@ -86,7 +82,7 @@ using EventHandler = void (*)(const Event& event, void* context);
 esp_err_t Init();
 void SetEventHandler(EventHandler handler, void* context);
 Snapshot GetSnapshot();
-const std::array<TagOption, 4>& TagOptions();
+const std::array<TagOption, 5>& TagOptions();
 
 bool HandlePowerPressDown(const Context& context);
 bool HandlePowerLongPressStart(const Context& context);
@@ -105,13 +101,7 @@ bool HandleStopPress();
 // produces no click and so just ends the wait.
 bool ConsumeStopClick(bool is_click);
 bool SubmitTagSelection(int selected_index);
-// Re-run transcription on an already-archived recording (e.g. an audio-only idea). Reuses the
-// live transcription pipeline: on success the transcript is saved to SD and the usual toasts
-// fire. Returns false if it can't start (busy, clip unreadable, provider not ready).
-bool BeginArchivedTranscription(const std::string& recording_id);
-
 void HandleRecordingEvent(const recording_service::Event& event);
-void HandleTranscriptionEvent(const transcription_service::Event& event);
 
 const char* PhaseName(Phase phase);
 

@@ -200,6 +200,8 @@ StopReason s_stop_reason = StopReason::kNone;
 PcmRingBuffer s_preroll_buffer;
 ClipBuffer s_clip_buffer;
 RecordedClipPtr s_last_clip;
+StreamSink s_stream_sink = nullptr;
+void* s_stream_context = nullptr;
 
 void SetSaveExportActive(bool active);
 
@@ -255,6 +257,7 @@ UiState BuildUiStateLocked()
     state.has_clip = s_has_clip;
     state.saving = s_saving;
     state.exporting = s_exporting;
+    state.streaming = s_stream_sink != nullptr;
     state.recorded_samples = s_clip_buffer.sample_count();
     if (s_has_clip && s_last_clip) {
         state.recorded_samples = s_last_clip->sample_count();
@@ -420,6 +423,16 @@ WavHeader BuildWavHeader(const RecordedClip& clip)
     return header;
 }
 
+// The microphone is shared by clips and the stream, so only the last user turns it off. Held
+// under s_mutex so it cannot race a start that has just turned the input on.
+void DisableInputIfIdle()
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    if (s_codec != nullptr && !s_capture_armed && !s_recording && s_stream_sink == nullptr) {
+        s_codec->EnableInput(false);
+    }
+}
+
 void CaptureTask(void*)
 {
     std::vector<int16_t> samples(kCaptureChunkSamples, 0);
@@ -428,7 +441,8 @@ void CaptureTask(void*)
         bool should_capture = false;
         {
             std::lock_guard<std::mutex> lock(s_mutex);
-            should_capture = s_initialized && (s_capture_armed || s_recording);
+            should_capture = s_initialized &&
+                             (s_capture_armed || s_recording || s_stream_sink != nullptr);
         }
 
         if (!should_capture || s_codec == nullptr) {
@@ -449,6 +463,10 @@ void CaptureTask(void*)
             std::lock_guard<std::mutex> lock(s_mutex);
             s_input_level_percent = CalculateInputLevelPercent(samples.data(), read_count);
 
+            if (s_stream_sink != nullptr) {
+                s_stream_sink(samples.data(), read_count, s_stream_context);
+            }
+
             if (s_capture_armed) {
                 s_preroll_buffer.Push(samples.data(), read_count);
             }
@@ -468,7 +486,7 @@ void CaptureTask(void*)
         }
 
         if (reached_max) {
-            s_codec->EnableInput(false);
+            DisableInputIfIdle();
             Notify();
         }
     }
@@ -601,10 +619,9 @@ esp_err_t Arm()
         return err;
     }
 
-    s_codec->EnableInput(true);
-
     {
         std::lock_guard<std::mutex> lock(s_mutex);
+        s_codec->EnableInput(true);
         s_capture_armed = true;
         s_recording = false;
         s_capture_preview = false;
@@ -677,9 +694,7 @@ esp_err_t Finish()
     }
 
     StopPreviewTimer();
-    if (s_codec != nullptr) {
-        s_codec->EnableInput(false);
-    }
+    DisableInputIfIdle();
     ESP_LOGI(kTag, "Recording finished: had_recording=%d", had_recording ? 1 : 0);
     Notify();
     return ESP_OK;
@@ -705,9 +720,7 @@ esp_err_t Cancel()
     }
 
     StopPreviewTimer();
-    if (s_codec != nullptr) {
-        s_codec->EnableInput(false);
-    }
+    DisableInputIfIdle();
     ESP_LOGI(kTag, "Recording canceled");
     Notify();
     return ESP_OK;
@@ -734,6 +747,47 @@ RecordedClipPtr GetRecordedClip()
 {
     std::lock_guard<std::mutex> lock(s_mutex);
     return s_last_clip;
+}
+
+esp_err_t StartStream(StreamSink sink, void* context)
+{
+    if (sink == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const esp_err_t err = Init();
+    if (err != ESP_OK) {
+        return err;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_stream_sink != nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
+        s_codec->EnableInput(true);
+        s_stream_context = context;
+        s_stream_sink = sink;
+    }
+    ESP_LOGI(kTag, "Audio stream started");
+    return ESP_OK;
+}
+
+void StopStream()
+{
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_stream_sink == nullptr) {
+            return;
+        }
+        s_stream_sink = nullptr;
+        s_stream_context = nullptr;
+    }
+    DisableInputIfIdle();
+    ESP_LOGI(kTag, "Audio stream stopped");
+}
+
+uint32_t SampleRateHz()
+{
+    return kSampleRateHz;
 }
 
 esp_err_t SaveLastClipWav(const char* path)
