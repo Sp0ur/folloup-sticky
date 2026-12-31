@@ -67,7 +67,7 @@ bool IsMicActive()
         return false;
     }
     const recording_service::UiState recording_state = recording_service::GetUiState();
-    return recording_state.preview || recording_state.recording;
+    return recording_state.preview || recording_state.recording || recording_state.streaming;
 }
 
 bool LayoutStateEquals(const LayoutState& lhs, const LayoutState& rhs)

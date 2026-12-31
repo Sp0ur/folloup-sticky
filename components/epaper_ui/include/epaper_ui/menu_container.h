@@ -38,6 +38,18 @@ struct MenuContainerStyle {
     int item_gap = 0;
 };
 
+// First item to show when a list is longer than its `visible_rows`. Moves a page at a time,
+// so most focus moves redraw two rows rather than the whole list.
+constexpr int MenuWindowStart(int anchor_index, int item_count, int visible_rows)
+{
+    if (visible_rows <= 0 || item_count <= visible_rows || anchor_index < visible_rows) {
+        return 0;
+    }
+    const int page_start = (anchor_index / visible_rows) * visible_rows;
+    const int last_start = item_count - visible_rows;
+    return page_start < last_start ? page_start : last_start;
+}
+
 UiRect MenuContainerBounds(int origin_x,
                            int origin_y,
                            const MenuContainerState& state,

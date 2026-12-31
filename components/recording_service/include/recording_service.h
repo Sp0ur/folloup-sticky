@@ -45,6 +45,9 @@ struct UiState {
     bool has_clip = false;
     bool saving = false;
     bool exporting = false;
+    // Audio is being handed to a stream (a meeting). Independent of the clip fields above:
+    // a quick memo can be taken while streaming.
+    bool streaming = false;
     size_t recorded_samples = 0;
     uint32_t duration_ms = 0;
     uint32_t max_recording_ms = 0;
@@ -142,6 +145,14 @@ esp_err_t Finish();
 esp_err_t Cancel();
 void DiscardClip();
 RecordedClipPtr GetRecordedClip();
+
+// Hands captured audio to `sink` until StopStream, without keeping it in memory. The sink runs
+// on the capture task with the recorder locked, so it must only copy and return, and must not
+// call back into this service. Once StopStream returns the sink is not called again.
+using StreamSink = void (*)(const int16_t* samples, size_t sample_count, void* context);
+esp_err_t StartStream(StreamSink sink, void* context);
+void StopStream();
+uint32_t SampleRateHz();
 
 esp_err_t SaveLastClipWav(const char* path);
 esp_err_t RecordDebugClipToWav(const char* path, uint32_t lead_in_ms = 1000,

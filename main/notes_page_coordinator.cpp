@@ -13,7 +13,7 @@ using recording_archive_service::RecordingTag;
 bool IsNotesTag(RecordingTag tag)
 {
     // Notes groups Note + Idea; Task lives on the (future) Todos page.
-    return tag == RecordingTag::kNote || tag == RecordingTag::kIdea;
+    return tag != RecordingTag::kTask;
 }
 
 int64_t EntryUnixSeconds(const RecordingEntry& entry)

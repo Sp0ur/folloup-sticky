@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "home_menu.h"
 #include "sdkconfig.h"
 
 namespace {
@@ -90,7 +91,10 @@ void DashboardPageCoordinator::PrepareForShow()
                  static_cast<unsigned>(welcome_seed_),
                  static_cast<unsigned>(WelcomePeriodsSinceEpoch()));
     }
+    navigation_model_ = page_navigation::BuildDashboardPageNavigationModel(
+        static_cast<int>(home_menu::Apps().size()));
     focus_.Configure(navigation_model_.item_count, 0);
+    menu_anchor_index_ = 0;
 }
 
 bool DashboardPageCoordinator::MoveFocus(int delta)
@@ -98,12 +102,24 @@ bool DashboardPageCoordinator::MoveFocus(int delta)
     if (delta == 0) {
         return false;
     }
-    return focus_.Move(delta);
+    const bool moved = focus_.Move(delta);
+    UpdateMenuAnchor();
+    return moved;
 }
 
 bool DashboardPageCoordinator::SetFocusIndex(int index)
 {
-    return focus_.SetIndex(index);
+    const bool changed = focus_.SetIndex(index);
+    UpdateMenuAnchor();
+    return changed;
+}
+
+void DashboardPageCoordinator::UpdateMenuAnchor()
+{
+    const int menu_index = FocusedMenuIndex();
+    if (menu_index >= 0) {
+        menu_anchor_index_ = menu_index;
+    }
 }
 
 bool DashboardPageCoordinator::IsRoleFocused(NavigationItemRole role) const
@@ -159,11 +175,12 @@ epaper_ui::DashboardPageState DashboardPageCoordinator::BuildState() const
     }
 
     state.menu.selected_index = FocusedMenuIndex();
-    state.menu.shows_follow_up_badge = archive_.follow_up_recording_count > 0;
-    state.menu.shows_notes_badge = archive_.notes_recording_count > 0;
-    state.menu.shows_todos_badge = archive_.todo_recording_count > 0;
-    state.menu.follow_up_badge_text = std::to_string(archive_.follow_up_recording_count);
-    state.menu.notes_badge_text = std::to_string(archive_.notes_recording_count);
-    state.menu.todos_badge_text = std::to_string(archive_.todo_recording_count);
+    state.menu.anchor_index = menu_anchor_index_;
+    for (const home_menu::App& app : home_menu::Apps()) {
+        state.menu.items.push_back({
+            .label_text = app.label,
+            .badge_text = app.badge != nullptr ? app.badge(archive_) : std::string(),
+        });
+    }
     return state;
 }

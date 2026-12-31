@@ -1,7 +1,6 @@
 #include "epaper_ui/dashboard_page.h"
 
 #include <algorithm>
-#include <array>
 
 #include "epaper_ui/menu_container.h"
 #include "render_utils.h"
@@ -15,9 +14,7 @@ constexpr int kWelcomeMiddleGap = design::spacing::k48;
 constexpr int kMiddleMenuGap = design::spacing::k8;
 constexpr auto kProgressLabelRole = design::TypographyRole::kLabelSmallBlack;
 
-constexpr std::array<const char*, kDashboardMenuItemCount> kMenuLabels = {
-    "Follow up", "Summarize", "Vibe check", "Notes", "Todos",
-};
+constexpr int kScrollBarWidth = design::spacing::k4;
 
 int PageWidth(int portrait_width)
 {
@@ -48,7 +45,7 @@ ProgressBarStyle ProgressStyle(int width)
 
 MenuContainerState MenuState(const DashboardPageState& state)
 {
-    return {state.menu.selected_index, kDashboardMenuItemCount};
+    return {state.menu.selected_index, static_cast<int>(state.menu.items.size())};
 }
 
 MenuContainerStyle MenuStyle(int width)
@@ -67,11 +64,11 @@ struct Layout {
     bool shows_banner = false;
     UiRect middle = {};
     int menu_y = 0;
+    int menu_rows = 0;  // How many fit above the footer.
 };
 
 Layout BuildLayout(int portrait_width, int portrait_height, const DashboardPageState& state)
 {
-    (void)portrait_height;
     const int page_width = PageWidth(portrait_width);
     const int content_top = StatusBarHeight() + kContentTopGap;
 
@@ -88,82 +85,13 @@ Layout BuildLayout(int portrait_width, int portrait_height, const DashboardPageS
             ProgressBarBounds(kMargin, middle_y, state.current_progress, ProgressStyle(page_width));
     }
     layout.menu_y = layout.middle.bottom() + kMiddleMenuGap;
+    const int footer_top = portrait_height - design::global_footer::kBottomPadding -
+                           design::global_footer::kButtonSize;
+    layout.menu_rows = std::max(1, (footer_top - layout.menu_y) / design::menu_item::kHeight);
     return layout;
 }
 
-bool MenuItemShowsBadge(const DashboardPageMenuState& menu, int index)
-{
-    switch (index) {
-        case 0:
-            return menu.shows_follow_up_badge;
-        case 3:
-            return menu.shows_notes_badge;
-        case 4:
-            return menu.shows_todos_badge;
-        default:
-            return false;
-    }
-}
-
-BadgeState MenuItemBadge(const DashboardPageMenuState& menu, int index)
-{
-    switch (index) {
-        case 0:
-            return {menu.follow_up_badge_text, false};
-        case 3:
-            return {menu.notes_badge_text, false};
-        case 4:
-            return {menu.todos_badge_text, false};
-        default:
-            return {};
-    }
-}
-
 }  // namespace
-
-const char* DashboardMenuItemLabel(int index)
-{
-    if (index < 0 || index >= kDashboardMenuItemCount) {
-        return "";
-    }
-    return kMenuLabels[static_cast<size_t>(index)];
-}
-
-UiRect DashboardMenuItemBounds(int portrait_width,
-                               int portrait_height,
-                               const DashboardPageState& state,
-                               int index)
-{
-    if (index < 0 || index >= kDashboardMenuItemCount) {
-        return {};
-    }
-    const Layout layout = BuildLayout(portrait_width, portrait_height, state);
-    return MenuContainerItemBounds(kMargin, layout.menu_y, MenuState(state),
-                                   MenuStyle(PageWidth(portrait_width)), index);
-}
-
-bool HitTestDashboardMenuItem(int portrait_width,
-                              int portrait_height,
-                              const DashboardPageState& state,
-                              int x,
-                              int y,
-                              int* index)
-{
-    if (index != nullptr) {
-        *index = -1;
-    }
-    for (int candidate = 0; candidate < kDashboardMenuItemCount; ++candidate) {
-        const UiRect bounds =
-            DashboardMenuItemBounds(portrait_width, portrait_height, state, candidate);
-        if (!bounds.IsEmpty() && bounds.Contains(x, y)) {
-            if (index != nullptr) {
-                *index = candidate;
-            }
-            return true;
-        }
-    }
-    return false;
-}
 
 void DrawDashboardPage(uint8_t* framebuffer,
                        int raw_width,
@@ -200,23 +128,42 @@ void DrawDashboardPage(uint8_t* framebuffer,
                         ProgressStyle(page_width));
     }
 
-    for (int index = 0; index < kDashboardMenuItemCount; ++index) {
+    const int count = static_cast<int>(state.menu.items.size());
+    const int first = MenuWindowStart(state.menu.anchor_index, count, layout.menu_rows);
+    const int rows = std::min(count, layout.menu_rows);
+    const bool scrolls = count > layout.menu_rows;
+    const int menu_width = page_width - (scrolls ? kScrollBarWidth + design::spacing::k8 : 0);
+    for (int row = 0; row < rows; ++row) {
+        const int index = first + row;
+        const DashboardMenuEntry& entry = state.menu.items[static_cast<size_t>(index)];
         const UiRect bounds = MenuContainerItemBounds(kMargin, layout.menu_y, MenuState(state),
-                                                      MenuStyle(page_width), index);
+                                                      MenuStyle(menu_width), row);
         MenuItemState item = {};
-        item.label_text = DashboardMenuItemLabel(index);
+        item.label_text = entry.label_text;
         item.selected = index == state.menu.selected_index;
-        item.shows_badge = MenuItemShowsBadge(state.menu, index);
-        item.badge = MenuItemBadge(state.menu, index);
+        item.shows_badge = !entry.badge_text.empty();
+        item.badge = {entry.badge_text, false};
 
         MenuItemStyle item_style = {};
         item_style.width = bounds.width;
         item_style.height = bounds.height;
-        if (index == kDashboardMenuItemCount - 1) {
+        if (row == rows - 1) {
             item_style.bottom_border_thickness = 0;  // no separator under the last row
         }
         DrawMenuItem(framebuffer, raw_width, raw_height, portrait_width, portrait_height, bounds.x,
                      bounds.y, item, item_style);
+    }
+
+    if (scrolls) {
+        const int track_height = rows * design::menu_item::kHeight;
+        const int track_x = portrait_width - kMargin - kScrollBarWidth;
+        FillPortraitRect(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                         {track_x + kScrollBarWidth / 2, layout.menu_y, 1, track_height},
+                         design::color::kBlack);
+        FillPortraitRect(framebuffer, raw_width, raw_height, portrait_width, portrait_height,
+                         {track_x, layout.menu_y + (track_height * first) / count, kScrollBarWidth,
+                          (track_height * rows) / count},
+                         design::color::kBlack);
     }
 
     DrawGlobalFooter(framebuffer, raw_width, raw_height, portrait_width, portrait_height,

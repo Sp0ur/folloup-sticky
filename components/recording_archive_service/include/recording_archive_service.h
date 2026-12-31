@@ -14,6 +14,16 @@ enum class RecordingTag : uint8_t {
     kNote = 0,
     kTask,
     kIdea,
+    kMeeting,
+};
+
+// Whether a recording still needs a transcript. Persisted, so the queue survives a restart.
+enum class TranscriptionState : uint8_t {
+    kNone = 0,  // Never asked for: recordings made before this field existed.
+    kPending,   // Queued until Gemini can be reached.
+    kOff,       // The user turned it off for this recording.
+    kFailed,    // Gave up; the user can ask again.
+    kDone,
 };
 
 // Per-recording metadata persisted as the sidecar JSON next to each clip. This is the
@@ -26,6 +36,7 @@ struct RecordingMetadata {
     bool time_valid = false;
     uint32_t duration_ms = 0;
     bool has_transcript = false;
+    TranscriptionState transcription = TranscriptionState::kNone;
     RecordingTag tag = RecordingTag::kNote;
     bool completed = false;
     bool follow_up = false;
@@ -46,6 +57,7 @@ struct RecordingEntry {
 
 struct SaveOptions {
     RecordingTag tag = RecordingTag::kNote;
+    bool transcribe = true;
 };
 
 struct SaveResult {
@@ -103,9 +115,29 @@ void RefreshAsync();
 std::vector<RecordingEntry> ListRecordings(esp_err_t* status = nullptr);
 // Delete a recording and all of its sidecar files (.wav/.json/.txt), then re-aggregate.
 bool DeleteRecording(const std::string& recording_id);
-// Load an archived recording's WAV back into an in-memory clip (e.g. to re-transcribe it).
-// Runs SD I/O on the caller's task; returns nullptr when the clip can't be read.
-recording_service::RecordedClipPtr LoadClip(const std::string& recording_id);
+
+// A recording written to the card while it is being made. Begin creates the files and hides
+// the entry from lists until Finish. If power is lost in between, the next archive refresh
+// repairs the WAV and its details and the recording appears as normal.
+bool BeginStreamRecording(const SaveOptions& options, uint32_t sample_rate_hz,
+                          std::string* recording_id, std::string* recording_path);
+bool FinishStreamRecording(const std::string& recording_id, uint32_t duration_ms, bool transcribe);
+
+bool SetTranscriptionState(const std::string& recording_id, TranscriptionState state);
+
+struct PendingTranscription {
+    std::string recording_id = {};
+    std::string recording_path = {};
+};
+// Oldest recording waiting for a transcript; an empty id when there is none.
+esp_err_t FindPendingTranscription(PendingTranscription* pending);
+// Transcript so far for audio sent in parts, so a restart resumes instead of starting again.
+struct TranscriptProgress {
+    uint32_t next_sample = 0;
+    std::string text = {};
+};
+TranscriptProgress LoadTranscriptProgress(const std::string& recording_id);
+bool SaveTranscriptProgress(const std::string& recording_id, const TranscriptProgress& progress);
 
 // Flip per-recording metadata flags and re-aggregate. Inert until a page invokes them.
 bool MarkRecordingCompleted(const std::string& recording_id, bool completed);

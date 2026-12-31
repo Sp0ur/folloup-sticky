@@ -66,6 +66,15 @@ Snapshot GetSnapshot();
 bool GetStorageStats(StorageStats* stats);
 esp_err_t RunWithMountedFilesystem(MountedFilesystemHandler handler, void* context);
 
+// Short card access for work that repeats in the background (a meeting being written, audio
+// being read for upload). Unlike RunWithMountedFilesystem it does not mark storage busy, which
+// would make the UI ignore button presses, does not notify, and never mounts or remounts:
+// it fails when the card is not mounted. Keep each call short; it holds the card lock.
+esp_err_t RunBackgroundIo(MountedFilesystemHandler handler, void* context);
+
+// While a recording is being written to the card, formatting and USB mode are refused.
+void SetRecordingToCard(bool active);
+
 // Queues a job on the storage worker, whose stack is in internal RAM. This is where code
 // that may be running on a PSRAM stack sends its flash and NVS writes.
 bool RunOnWorker(void (*job)());

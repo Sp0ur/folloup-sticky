@@ -1,5 +1,6 @@
 #include "recording_archive_service.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <ctime>
 #include <dirent.h>
 #include <mutex>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -21,6 +23,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "storage_service.h"
+#include "wav_file.h"
 
 namespace recording_archive_service {
 namespace {
@@ -55,23 +58,20 @@ EventHandler s_event_handler = nullptr;
 void* s_event_context = nullptr;
 std::atomic<bool> s_refresh_in_flight{false};
 
-struct WavHeader {
-    char riff[4];
-    uint32_t chunk_size;
-    char wave[4];
-    char fmt[4];
-    uint32_t subchunk1_size;
-    uint16_t audio_format;
-    uint16_t num_channels;
-    uint32_t sample_rate;
-    uint32_t byte_rate;
-    uint16_t block_align;
-    uint16_t bits_per_sample;
-    char data[4];
-    uint32_t data_size;
-};
+// Present only while a recording is being streamed to the card. Finding one with no recording
+// running means power was lost part-way.
+constexpr const char* kStreamMarkerSuffix = ".rec";
+constexpr const char* kProgressSuffix = ".prt";
+constexpr const char* kTempSuffix = ".tmp";
 
-static_assert(sizeof(WavHeader) == 44, "WAV header must be 44 bytes");
+// The recording being streamed now (guarded by s_mutex); hidden from lists and never repaired.
+std::string s_active_stream_id = {};
+
+bool IsActiveStream(const std::string& recording_id)
+{
+    std::lock_guard<std::mutex> lock(s_mutex);
+    return !recording_id.empty() && recording_id == s_active_stream_id;
+}
 
 // A recording's tag decides whether it belongs to the Todos list or the Notes
 // list. This is the single source of truth for that split: routing to disk and
@@ -176,26 +176,6 @@ std::string FormatLocalDate(int64_t unix_seconds, bool* time_valid_out)
     return buffer;
 }
 
-WavHeader BuildWavHeader(const recording_service::RecordedClip& clip)
-{
-    const uint32_t data_size = static_cast<uint32_t>(clip.pcm16_byte_count());
-    WavHeader header = {};
-    std::memcpy(header.riff, "RIFF", sizeof(header.riff));
-    header.chunk_size = static_cast<uint32_t>(36U + data_size);
-    std::memcpy(header.wave, "WAVE", sizeof(header.wave));
-    std::memcpy(header.fmt, "fmt ", sizeof(header.fmt));
-    header.subchunk1_size = 16;
-    header.audio_format = 1;
-    header.num_channels = 1;
-    header.sample_rate = clip.sample_rate_hz();
-    header.byte_rate = clip.sample_rate_hz() * sizeof(int16_t);
-    header.block_align = sizeof(int16_t);
-    header.bits_per_sample = 16;
-    std::memcpy(header.data, "data", sizeof(header.data));
-    header.data_size = data_size;
-    return header;
-}
-
 bool WriteFileBytes(const std::string& path, const void* data, size_t size)
 {
     errno = 0;
@@ -209,9 +189,9 @@ bool WriteFileBytes(const std::string& path, const void* data, size_t size)
         return false;
     }
 
-    const bool ok = size == 0 || std::fwrite(data, 1, size, file) == size;
+    bool ok = size == 0 || std::fwrite(data, 1, size, file) == size;
     const int write_errno = errno;
-    std::fclose(file);
+    ok = std::fclose(file) == 0 && ok;
     if (!ok) {
         ESP_LOGW(kTag,
                  "Write file failed: %s errno=%d (%s)",
@@ -220,6 +200,24 @@ bool WriteFileBytes(const std::string& path, const void* data, size_t size)
                  std::strerror(write_errno));
     }
     return ok;
+}
+
+// Replaces a file so that a power cut leaves the old or the new contents, never a partial
+// one. FAT cannot rename over a file, so there is a moment with only the .tmp copy, which
+// RepairArchive picks up.
+bool ReplaceMetadata(const std::string& path, const std::string& json)
+{
+    const std::string base = path.substr(0, path.size() - 5);  // strip ".json"
+    const std::string temp = base + kTempSuffix;
+    if (json.empty() || !WriteFileBytes(temp, json.data(), json.size())) {
+        return false;
+    }
+    (void)unlink(path.c_str());
+    if (std::rename(temp.c_str(), path.c_str()) != 0) {
+        ESP_LOGW(kTag, "Replace %s failed: errno=%d", path.c_str(), errno);
+        return false;
+    }
+    return true;
 }
 
 bool WriteClipWav(const std::string& path, const recording_service::RecordedClip& clip)
@@ -235,8 +233,8 @@ bool WriteClipWav(const std::string& path, const recording_service::RecordedClip
         return false;
     }
 
-    const WavHeader header = BuildWavHeader(clip);
-    bool ok = std::fwrite(&header, sizeof(header), 1, file) == 1;
+    const auto header = wav_file::BuildHeader(clip.sample_count(), clip.sample_rate_hz());
+    bool ok = std::fwrite(header.data(), 1, header.size(), file) == header.size();
     clip.ForEachChunk([&](const int16_t* samples, size_t sample_count) {
         if (!ok || samples == nullptr || sample_count == 0) {
             return;
@@ -256,6 +254,35 @@ bool WriteClipWav(const std::string& path, const recording_service::RecordedClip
     return ok;
 }
 
+const char* TranscriptionStateName(TranscriptionState state)
+{
+    switch (state) {
+        case TranscriptionState::kPending:
+            return "pending";
+        case TranscriptionState::kOff:
+            return "off";
+        case TranscriptionState::kFailed:
+            return "failed";
+        case TranscriptionState::kDone:
+            return "done";
+        case TranscriptionState::kNone:
+        default:
+            return "none";
+    }
+}
+
+TranscriptionState ParseTranscriptionState(const char* name)
+{
+    for (const TranscriptionState state :
+         {TranscriptionState::kPending, TranscriptionState::kOff, TranscriptionState::kFailed,
+          TranscriptionState::kDone}) {
+        if (std::strcmp(name, TranscriptionStateName(state)) == 0) {
+            return state;
+        }
+    }
+    return TranscriptionState::kNone;
+}
+
 std::string SerializeMetadata(const ArchiveMetadata& metadata)
 {
     cJSON* root = cJSON_CreateObject();
@@ -267,6 +294,8 @@ std::string SerializeMetadata(const ArchiveMetadata& metadata)
     cJSON_AddBoolToObject(root, "time_valid", metadata.time_valid);
     cJSON_AddNumberToObject(root, "duration_ms", metadata.duration_ms);
     cJSON_AddBoolToObject(root, "has_transcript", metadata.has_transcript);
+    cJSON_AddStringToObject(root, "transcription",
+                            TranscriptionStateName(metadata.transcription));
     cJSON_AddStringToObject(root, "tag", TagName(metadata.tag));
     cJSON_AddBoolToObject(root, "completed", metadata.completed);
     cJSON_AddBoolToObject(root, "follow_up", metadata.follow_up);
@@ -324,12 +353,19 @@ bool ParseMetadata(const std::string& json, ArchiveMetadata* metadata)
     cJSON* has_transcript = cJSON_GetObjectItemCaseSensitive(root, "has_transcript");
     parsed.has_transcript = cJSON_IsTrue(has_transcript);
 
+    cJSON* transcription = cJSON_GetObjectItemCaseSensitive(root, "transcription");
+    if (cJSON_IsString(transcription) && transcription->valuestring != nullptr) {
+        parsed.transcription = ParseTranscriptionState(transcription->valuestring);
+    }
+
     cJSON* tag = cJSON_GetObjectItemCaseSensitive(root, "tag");
     if (cJSON_IsString(tag) && tag->valuestring != nullptr) {
         if (std::strcmp(tag->valuestring, "task") == 0) {
             parsed.tag = RecordingTag::kTask;
         } else if (std::strcmp(tag->valuestring, "idea") == 0) {
             parsed.tag = RecordingTag::kIdea;
+        } else if (std::strcmp(tag->valuestring, "meeting") == 0) {
+            parsed.tag = RecordingTag::kMeeting;
         } else {
             parsed.tag = RecordingTag::kNote;
         }
@@ -444,6 +480,8 @@ esp_err_t SaveClipOnMountedFilesystem(const char* mount_point, void* context)
     metadata.created_local_date = FormatLocalDate(now_s, &metadata.time_valid);
     metadata.duration_ms = save->clip->duration_ms();
     metadata.has_transcript = false;
+    metadata.transcription = save->options.transcribe ? TranscriptionState::kPending
+                                                      : TranscriptionState::kOff;
     metadata.tag = save->options.tag;
 
     result.clip_saved = WriteClipWav(result.recording_path, *save->clip);
@@ -460,9 +498,7 @@ esp_err_t SaveClipOnMountedFilesystem(const char* mount_point, void* context)
              static_cast<unsigned>(metadata_json.size()),
              metadata.has_transcript ? 1 : 0,
              metadata.time_valid ? 1 : 0);
-    result.metadata_saved = WriteFileBytes(result.metadata_path,
-                                           metadata_json.data(),
-                                           metadata_json.size());
+    result.metadata_saved = ReplaceMetadata(result.metadata_path, metadata_json);
     result.success = result.clip_saved && result.metadata_saved;
     result.status_message = result.success ? "Recording saved" : "Recording saved with metadata issue";
     if (!result.metadata_saved) {
@@ -530,16 +566,18 @@ esp_err_t SaveTranscriptOnMountedFilesystem(const char* mount_point, void* conte
     std::string metadata_json;
     if (ReadTextFile(result.metadata_path, &metadata_json) && ParseMetadata(metadata_json, &metadata)) {
         metadata.has_transcript = true;
+        metadata.transcription = TranscriptionState::kDone;
         const std::string updated_json = SerializeMetadata(metadata);
         ESP_LOGI(kTag,
                  "Updating metadata JSON for transcript: id=%s bytes=%u",
                  result.recording_id.c_str(),
                  static_cast<unsigned>(updated_json.size()));
-        result.metadata_saved = WriteFileBytes(result.metadata_path,
-                                               updated_json.data(),
-                                               updated_json.size());
+        result.metadata_saved = ReplaceMetadata(result.metadata_path, updated_json);
     } else {
         result.metadata_saved = false;
+    }
+    if (result.metadata_saved) {
+        (void)unlink((base_path + kProgressSuffix).c_str());
     }
 
     result.success = result.transcript_saved;
@@ -617,6 +655,10 @@ esp_err_t ScanDirectoryInto(const std::string& directory, Snapshot* snapshot)
             continue;
         }
 
+        if (IsActiveStream(name.substr(0, name.size() - 5))) {
+            continue;
+        }
+
         std::string json;
         if (!ReadTextFile(JoinPath(directory, name), &json)) {
             ESP_LOGW(kTag, "Read failed for %s during scan", name.c_str());
@@ -680,6 +722,8 @@ struct MutateContext {
     bool follow_up_completed = false;
     bool set_tag = false;
     RecordingTag tag = RecordingTag::kNote;
+    bool set_transcription = false;
+    TranscriptionState transcription = TranscriptionState::kNone;
     bool applied = false;
 };
 
@@ -712,9 +756,12 @@ esp_err_t MutateMetadataOnMountedFilesystem(const char* mount_point, void* conte
     if (mutate->set_tag) {
         metadata.tag = mutate->tag;
     }
+    if (mutate->set_transcription) {
+        metadata.transcription = mutate->transcription;
+    }
 
     const std::string updated = SerializeMetadata(metadata);
-    mutate->applied = WriteFileBytes(metadata_path, updated.data(), updated.size());
+    mutate->applied = ReplaceMetadata(metadata_path, updated);
     return mutate->applied ? ESP_OK : ESP_FAIL;
 }
 
@@ -758,6 +805,10 @@ esp_err_t ListEntriesInDirectory(const std::string& directory, std::vector<Recor
 
         const std::string name = dir_entry->d_name;
         if (name.size() < 6 || name.compare(name.size() - 5, 5, ".json") != 0) {
+            continue;
+        }
+
+        if (IsActiveStream(name.substr(0, name.size() - 5))) {
             continue;
         }
 
@@ -815,66 +866,248 @@ esp_err_t ListEntriesOnMountedFilesystem(const char* mount_point, void* context)
     return err;
 }
 
-struct LoadClipContext {
-    const char* recording_id = nullptr;
-    recording_service::RecordedClipPtr* out_clip = nullptr;
+// --- Streamed recordings ---------------------------------------------------
+
+struct BeginStreamContext {
+    SaveOptions options = {};
+    uint32_t sample_rate_hz = 0;
+    std::string recording_id = {};
+    std::string recording_path = {};
 };
 
-// Read an archived PCM16-mono WAV back into a RecordedClip so it can be re-transcribed.
-esp_err_t LoadClipOnMountedFilesystem(const char* mount_point, void* context)
+esp_err_t BeginStreamOnMountedFilesystem(const char* mount_point, void* context)
 {
-    auto* load = static_cast<LoadClipContext*>(context);
-    if (mount_point == nullptr || load == nullptr || load->recording_id == nullptr ||
-        load->out_clip == nullptr) {
-        return ESP_ERR_INVALID_ARG;
+    auto* begin = static_cast<BeginStreamContext*>(context);
+    const std::string directory = JoinPath(mount_point, ArchiveSubdirectory(begin->options.tag));
+    if (!EnsureDirectoryExists(directory)) {
+        return ESP_FAIL;
     }
+    const std::string base_path = JoinPath(directory, begin->recording_id);
+    begin->recording_path = base_path + ".wav";
 
+    ArchiveMetadata metadata = {};
+    metadata.recording_id = begin->recording_id;
+    metadata.created_unix_seconds = static_cast<int64_t>(std::time(nullptr));
+    metadata.created_local_date =
+        FormatLocalDate(metadata.created_unix_seconds, &metadata.time_valid);
+    metadata.transcription = begin->options.transcribe ? TranscriptionState::kPending
+                                                       : TranscriptionState::kOff;
+    metadata.tag = begin->options.tag;
+
+    // Marker first: whatever exists after a power cut is then known to be unfinished.
+    if (WriteFileBytes(base_path + kStreamMarkerSuffix, "", 0) &&
+        ReplaceMetadata(base_path + ".json", SerializeMetadata(metadata)) &&
+        wav_file::Create(begin->recording_path, begin->sample_rate_hz)) {
+        return ESP_OK;
+    }
+    for (const char* suffix : {".wav", ".json", kTempSuffix, kStreamMarkerSuffix}) {
+        (void)unlink((base_path + suffix).c_str());
+    }
+    return ESP_FAIL;
+}
+
+struct FinishStreamContext {
+    const char* recording_id = nullptr;
+    uint32_t duration_ms = 0;
+    bool transcribe = true;
+};
+
+esp_err_t FinishStreamOnMountedFilesystem(const char* mount_point, void* context)
+{
+    auto* finish = static_cast<FinishStreamContext*>(context);
     std::string base_path;
-    if (!ResolveExistingBasePath(mount_point, load->recording_id, &base_path)) {
+    if (!ResolveExistingBasePath(mount_point, finish->recording_id, &base_path)) {
         return ESP_ERR_NOT_FOUND;
     }
+    std::string json;
+    ArchiveMetadata metadata = {};
+    if (!ReadTextFile(base_path + ".json", &json) || !ParseMetadata(json, &metadata)) {
+        return ESP_FAIL;
+    }
+    metadata.duration_ms = finish->duration_ms;
+    metadata.transcription =
+        finish->transcribe ? TranscriptionState::kPending : TranscriptionState::kOff;
+    if (!ReplaceMetadata(base_path + ".json", SerializeMetadata(metadata))) {
+        return ESP_FAIL;
+    }
+    (void)unlink((base_path + kStreamMarkerSuffix).c_str());
+    return ESP_OK;
+}
 
-    const std::string wav_path = base_path + ".wav";
-    FILE* file = std::fopen(wav_path.c_str(), "rb");
-    if (file == nullptr) {
+bool HasSuffix(const std::string& name, const char* suffix)
+{
+    const size_t length = std::strlen(suffix);
+    return name.size() > length && name.compare(name.size() - length, length, suffix) == 0;
+}
+
+// Brings one recording that was cut off back to a normal entry.
+void RepairRecording(const std::string& base_path, const std::string& recording_id,
+                     bool was_streaming)
+{
+    wav_file::Info info = {};
+    const bool wav_ok = wav_file::Repair(base_path + ".wav",
+                                         recording_service::SampleRateHz(), &info);
+    if (was_streaming && (!wav_ok || info.sample_count == 0)) {
+        struct stat st = {};
+        if (wav_ok || stat((base_path + ".wav").c_str(), &st) != 0) {
+            // Cut before any audio reached the card, so there is nothing to keep.
+            for (const char* suffix : {".wav", ".json", kTempSuffix, kStreamMarkerSuffix}) {
+                (void)unlink((base_path + suffix).c_str());
+            }
+        }
+        return;
+    }
+    if (!wav_ok) {
+        return;
+    }
+
+    ArchiveMetadata metadata = {};
+    std::string json;
+    const bool have_metadata =
+        (ReadTextFile(base_path + ".json", &json) && ParseMetadata(json, &metadata)) ||
+        (ReadTextFile(base_path + kTempSuffix, &json) && ParseMetadata(json, &metadata));
+    if (!have_metadata) {
+        // The details are gone. Leave transcription alone: we no longer know whether the user
+        // wanted this audio sent anywhere.
+        metadata = {};
+        metadata.recording_id = recording_id;
+        metadata.tag = was_streaming ? RecordingTag::kMeeting : RecordingTag::kNote;
+        struct stat st = {};
+        if (stat((base_path + ".wav").c_str(), &st) == 0) {
+            metadata.created_unix_seconds = static_cast<int64_t>(st.st_mtime);
+            metadata.created_local_date =
+                FormatLocalDate(metadata.created_unix_seconds, &metadata.time_valid);
+        }
+    }
+    metadata.duration_ms = info.duration_ms();
+    if (ReplaceMetadata(base_path + ".json", SerializeMetadata(metadata))) {
+        (void)unlink((base_path + kStreamMarkerSuffix).c_str());
+        ESP_LOGW(kTag, "Recovered interrupted recording: id=%s duration_ms=%lu",
+                 recording_id.c_str(), static_cast<unsigned long>(metadata.duration_ms));
+    }
+}
+
+esp_err_t RepairArchiveOnMountedFilesystem(const char* mount_point, void*)
+{
+    for (const char* subdirectory : {"recordings", "todos"}) {
+        const std::string directory = JoinPath(mount_point, subdirectory);
+        DIR* dir = opendir(directory.c_str());
+        if (dir == nullptr) {
+            continue;
+        }
+        std::set<std::string> streaming;
+        std::set<std::string> audio;
+        std::set<std::string> details;
+        while (const struct dirent* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            // Only files this firmware names; anything else on the card is the user's.
+            if (name.compare(0, 4, "rec_") != 0) {
+                continue;
+            }
+            if (HasSuffix(name, kStreamMarkerSuffix)) {
+                streaming.insert(name.substr(0, name.size() - 4));
+            } else if (HasSuffix(name, ".wav")) {
+                audio.insert(name.substr(0, name.size() - 4));
+            } else if (HasSuffix(name, ".json")) {
+                details.insert(name.substr(0, name.size() - 5));
+            }
+        }
+        closedir(dir);
+
+        for (const std::string& id : streaming) {
+            if (!IsActiveStream(id)) {
+                RepairRecording(JoinPath(directory, id), id, true);
+            }
+        }
+        for (const std::string& id : audio) {
+            if (streaming.count(id) == 0 && details.count(id) == 0 && !IsActiveStream(id)) {
+                RepairRecording(JoinPath(directory, id), id, false);
+            }
+        }
+    }
+    return ESP_OK;
+}
+
+// --- Transcription queue ---------------------------------------------------
+
+struct FindPendingContext {
+    PendingTranscription* pending = nullptr;
+};
+
+esp_err_t FindPendingOnMountedFilesystem(const char* mount_point, void* context)
+{
+    PendingTranscription& pending = *static_cast<FindPendingContext*>(context)->pending;
+    pending = {};
+    int64_t oldest = 0;
+    for (const char* subdirectory : {"recordings", "todos"}) {
+        const std::string directory = JoinPath(mount_point, subdirectory);
+        DIR* dir = opendir(directory.c_str());
+        if (dir == nullptr) {
+            continue;
+        }
+        while (const struct dirent* entry = readdir(dir)) {
+            const std::string name = entry->d_name;
+            if (!HasSuffix(name, ".json")) {
+                continue;
+            }
+            const std::string id = name.substr(0, name.size() - 5);
+            std::string json;
+            ArchiveMetadata metadata = {};
+            if (IsActiveStream(id) || !ReadTextFile(JoinPath(directory, name), &json) ||
+                !ParseMetadata(json, &metadata) || metadata.has_transcript ||
+                metadata.transcription != TranscriptionState::kPending) {
+                continue;
+            }
+            if (pending.recording_id.empty() || metadata.created_unix_seconds < oldest) {
+                oldest = metadata.created_unix_seconds;
+                pending.recording_id = id;
+                pending.recording_path = JoinPath(directory, id + ".wav");
+            }
+        }
+        closedir(dir);
+    }
+    return ESP_OK;
+}
+
+struct ProgressContext {
+    const char* recording_id = nullptr;
+    TranscriptProgress progress = {};
+};
+
+// "<next sample> <text bytes>\n<text>". The length exposes a write that was cut short.
+esp_err_t SaveProgressOnMountedFilesystem(const char* mount_point, void* context)
+{
+    auto* save = static_cast<ProgressContext*>(context);
+    std::string base_path;
+    if (!ResolveExistingBasePath(mount_point, save->recording_id, &base_path)) {
         return ESP_ERR_NOT_FOUND;
     }
+    const std::string content = std::to_string(save->progress.next_sample) + " " +
+                                std::to_string(save->progress.text.size()) + "\n" +
+                                save->progress.text;
+    return WriteFileBytes(base_path + kProgressSuffix, content.data(), content.size()) ? ESP_OK
+                                                                                       : ESP_FAIL;
+}
 
-    WavHeader header = {};
-    if (std::fread(&header, 1, sizeof(header), file) != sizeof(header) ||
-        std::memcmp(header.riff, "RIFF", 4) != 0 || std::memcmp(header.wave, "WAVE", 4) != 0) {
-        std::fclose(file);
-        return ESP_FAIL;
+esp_err_t LoadProgressOnMountedFilesystem(const char* mount_point, void* context)
+{
+    auto* load = static_cast<ProgressContext*>(context);
+    std::string base_path;
+    std::string content;
+    if (!ResolveExistingBasePath(mount_point, load->recording_id, &base_path) ||
+        !ReadTextFile(base_path + kProgressSuffix, &content)) {
+        return ESP_ERR_NOT_FOUND;
     }
-
-    // Trust the on-disk data chunk size, but clamp to what the file actually holds.
-    long file_size = 0;
-    if (std::fseek(file, 0, SEEK_END) == 0) {
-        file_size = std::ftell(file);
+    unsigned long next_sample = 0;
+    unsigned long text_bytes = 0;
+    const size_t newline = content.find('\n');
+    if (newline == std::string::npos ||
+        std::sscanf(content.c_str(), "%lu %lu", &next_sample, &text_bytes) != 2 ||
+        content.size() - newline - 1 != text_bytes) {
+        return ESP_ERR_NOT_FOUND;
     }
-    const size_t available_bytes =
-        file_size > static_cast<long>(sizeof(header)) ? static_cast<size_t>(file_size) - sizeof(header) : 0;
-    size_t data_bytes = std::min(static_cast<size_t>(header.data_size), available_bytes);
-    size_t sample_count = data_bytes / sizeof(int16_t);
-    if (sample_count == 0 || std::fseek(file, sizeof(header), SEEK_SET) != 0) {
-        std::fclose(file);
-        return ESP_FAIL;
-    }
-
-    recording_service::RecordedClip::Chunk chunk;
-    chunk.resize(sample_count);
-    const size_t read = std::fread(chunk.data(), sizeof(int16_t), sample_count, file);
-    std::fclose(file);
-    if (read == 0) {
-        return ESP_FAIL;
-    }
-    chunk.resize(read);
-
-    const uint32_t sample_rate = header.sample_rate != 0 ? header.sample_rate : 16000;
-    recording_service::RecordedClip::ChunkList chunks;
-    chunks.push_back(std::move(chunk));
-    *load->out_clip = std::make_shared<recording_service::RecordedClip>(sample_rate, read,
-                                                                        std::move(chunks));
+    load->progress.next_sample = static_cast<uint32_t>(next_sample);
+    load->progress.text = content.substr(newline + 1);
     return ESP_OK;
 }
 
@@ -972,6 +1205,7 @@ esp_err_t DeleteRecordingOnMountedFilesystem(const char* mount_point, void* cont
         moved[index] = true;
     }
 
+    (void)unlink((base_path + kProgressSuffix).c_str());
     del->deleted = true;
     return ESP_OK;
 }
@@ -1093,6 +1327,7 @@ bool ScanAndApply(bool force_notify)
 
 void RefreshJob()
 {
+    (void)storage_service::RunWithMountedFilesystem(RepairArchiveOnMountedFilesystem, nullptr);
     (void)ScanAndApply(false);
     s_refresh_in_flight.store(false, std::memory_order_release);
 }
@@ -1187,17 +1422,92 @@ bool DeleteRecording(const std::string& recording_id)
     return context.deleted;
 }
 
-recording_service::RecordedClipPtr LoadClip(const std::string& recording_id)
+bool BeginStreamRecording(const SaveOptions& options, uint32_t sample_rate_hz,
+                          std::string* recording_id, std::string* recording_path)
+{
+    if (recording_id == nullptr || recording_path == nullptr) {
+        return false;
+    }
+    BeginStreamContext context = {};
+    context.options = options;
+    context.sample_rate_hz = sample_rate_hz;
+    context.recording_id = GenerateRecordingId();
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (!s_active_stream_id.empty()) {
+            return false;
+        }
+        s_active_stream_id = context.recording_id;
+    }
+    if (storage_service::RunWithMountedFilesystem(BeginStreamOnMountedFilesystem, &context) !=
+        ESP_OK) {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_active_stream_id.clear();
+        return false;
+    }
+    *recording_id = context.recording_id;
+    *recording_path = context.recording_path;
+    return true;
+}
+
+bool FinishStreamRecording(const std::string& recording_id, uint32_t duration_ms, bool transcribe)
+{
+    FinishStreamContext context = {
+        .recording_id = recording_id.c_str(),
+        .duration_ms = duration_ms,
+        .transcribe = transcribe,
+    };
+    const esp_err_t err =
+        storage_service::RunWithMountedFilesystem(FinishStreamOnMountedFilesystem, &context);
+    {
+        std::lock_guard<std::mutex> lock(s_mutex);
+        if (s_active_stream_id == recording_id) {
+            s_active_stream_id.clear();
+        }
+    }
+    if (err == ESP_OK) {
+        (void)Refresh();
+    }
+    return err == ESP_OK;
+}
+
+bool SetTranscriptionState(const std::string& recording_id, TranscriptionState state)
 {
     if (recording_id.empty()) {
-        return nullptr;
+        return false;
     }
-    recording_service::RecordedClipPtr clip;
-    LoadClipContext context = {};
+    MutateContext context = {};
     context.recording_id = recording_id.c_str();
-    context.out_clip = &clip;
-    (void)storage_service::RunWithMountedFilesystem(LoadClipOnMountedFilesystem, &context);
-    return clip;
+    context.set_transcription = true;
+    context.transcription = state;
+    (void)storage_service::RunWithMountedFilesystem(MutateMetadataOnMountedFilesystem, &context);
+    if (context.applied) {
+        NotifyHandler();  // No count changes, but an open page may show the state.
+    }
+    return context.applied;
+}
+
+esp_err_t FindPendingTranscription(PendingTranscription* pending)
+{
+    if (pending == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    FindPendingContext context = {.pending = pending};
+    return storage_service::RunBackgroundIo(FindPendingOnMountedFilesystem, &context);
+}
+
+TranscriptProgress LoadTranscriptProgress(const std::string& recording_id)
+{
+    ProgressContext context = {.recording_id = recording_id.c_str()};
+    return storage_service::RunBackgroundIo(LoadProgressOnMountedFilesystem, &context) == ESP_OK
+               ? context.progress
+               : TranscriptProgress{};
+}
+
+bool SaveTranscriptProgress(const std::string& recording_id, const TranscriptProgress& progress)
+{
+    ProgressContext context = {.recording_id = recording_id.c_str(), .progress = progress};
+    return storage_service::RunBackgroundIo(SaveProgressOnMountedFilesystem, &context) == ESP_OK;
 }
 
 const char* TagName(RecordingTag tag)
@@ -1207,6 +1517,8 @@ const char* TagName(RecordingTag tag)
             return "task";
         case RecordingTag::kIdea:
             return "idea";
+        case RecordingTag::kMeeting:
+            return "meeting";
         case RecordingTag::kNote:
         default:
             return "note";

@@ -32,9 +32,12 @@ public:
     const page_navigation::RovingFocus& focus() const { return focus_; }
 
 private:
+    void UpdateMenuAnchor();
+
     page_navigation::NavigationModel navigation_model_ =
-        page_navigation::BuildDashboardPageNavigationModel();
+        page_navigation::BuildDashboardPageNavigationModel(0);
     page_navigation::RovingFocus focus_{navigation_model_.item_count, 0};
+    int menu_anchor_index_ = 0;  // Last focused menu item; keeps the list from jumping.
     recording_archive_service::Snapshot archive_ = {};
     // Random welcome-message phase, chosen once per boot; the day count is added on top so
     // the greeting also rotates daily (see BuildState).

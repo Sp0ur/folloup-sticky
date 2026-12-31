@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "epaper_ui/completion_banner.h"
 #include "epaper_ui/global_footer.h"
@@ -13,26 +14,18 @@
 
 namespace epaper_ui {
 
-// The dashboard's main menu has five fixed items; Follow up / Notes / Todos can show a badge.
-inline constexpr int kDashboardMenuItemCount = 5;
+struct DashboardMenuEntry {
+    std::string label_text = {};
+    std::string badge_text = {};  // Empty for no badge.
 
-// Fixed slot order of the dashboard menu (must match kMenuLabels in dashboard_page.cpp).
-enum class DashboardMenuItem : int {
-    kFollowUp = 0,
-    kSummarize,
-    kVibeCheck,
-    kNotes,
-    kTodos,
+    bool operator==(const DashboardMenuEntry& other) const = default;
 };
 
 struct DashboardPageMenuState {
+    std::vector<DashboardMenuEntry> items = {};
     int selected_index = -1;
-    bool shows_follow_up_badge = false;
-    bool shows_notes_badge = false;
-    bool shows_todos_badge = false;
-    std::string follow_up_badge_text = "New";
-    std::string notes_badge_text = "New";
-    std::string todos_badge_text = "New";
+    // Keeps this item in view, also while focus is on the footer.
+    int anchor_index = 0;
 
     bool operator==(const DashboardPageMenuState& other) const = default;
 };
@@ -48,19 +41,6 @@ struct DashboardPageState {
     bool operator==(const DashboardPageState& other) const = default;
 };
 
-// Label + badge-support for each fixed menu slot (0..kDashboardMenuItemCount-1).
-const char* DashboardMenuItemLabel(int index);
-
-UiRect DashboardMenuItemBounds(int portrait_width,
-                               int portrait_height,
-                               const DashboardPageState& state,
-                               int index);
-bool HitTestDashboardMenuItem(int portrait_width,
-                              int portrait_height,
-                              const DashboardPageState& state,
-                              int x,
-                              int y,
-                              int* index);
 void DrawDashboardPage(uint8_t* framebuffer,
                        int raw_width,
                        int raw_height,

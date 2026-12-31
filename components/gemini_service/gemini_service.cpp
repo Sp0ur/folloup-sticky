@@ -22,6 +22,7 @@
 #include "nvs.h"
 #include "recording_service.h"
 #include "sdkconfig.h"
+#include "wav_file.h"
 
 namespace gemini_service {
 namespace {
@@ -47,7 +48,9 @@ constexpr const char* kTranscriptPrompt =
     "Generate a verbatim transcript of the speech in this audio. Respond with transcript text "
     "only. Do not add commentary or formatting.";
 constexpr int kTranscribeTimeoutMs = 30000;
-constexpr size_t kHttpUploadChunkSamples = 2048;
+constexpr size_t kHttpUploadChunkSamples = 4096;
+constexpr TickType_t kFileReadyPollInterval = pdMS_TO_TICKS(2000);
+constexpr int kFileReadyAttempts = 30;
 
 struct AuthResult {
     bool success = false;
@@ -814,64 +817,6 @@ std::string JsonNestedStringField(cJSON* root, const char* first, const char* se
     return JsonStringField(item, second);
 }
 
-void AppendLe16(uint16_t value, std::array<uint8_t, 44>* out, size_t* offset)
-{
-    if (out == nullptr || offset == nullptr || *offset + 2U > out->size()) {
-        return;
-    }
-    (*out)[(*offset)++] = static_cast<uint8_t>(value & 0xFF);
-    (*out)[(*offset)++] = static_cast<uint8_t>((value >> 8) & 0xFF);
-}
-
-void AppendLe32(uint32_t value, std::array<uint8_t, 44>* out, size_t* offset)
-{
-    if (out == nullptr || offset == nullptr || *offset + 4U > out->size()) {
-        return;
-    }
-    (*out)[(*offset)++] = static_cast<uint8_t>(value & 0xFF);
-    (*out)[(*offset)++] = static_cast<uint8_t>((value >> 8) & 0xFF);
-    (*out)[(*offset)++] = static_cast<uint8_t>((value >> 16) & 0xFF);
-    (*out)[(*offset)++] = static_cast<uint8_t>((value >> 24) & 0xFF);
-}
-
-std::array<uint8_t, 44> BuildWavHeaderPcm16Mono(size_t sample_count, uint32_t sample_rate_hz)
-{
-    constexpr uint16_t kChannels = 1;
-    constexpr uint16_t kBitsPerSample = 16;
-    constexpr uint16_t kBlockAlign = kChannels * (kBitsPerSample / 8U);
-    const uint32_t data_bytes = static_cast<uint32_t>(sample_count * sizeof(int16_t));
-    const uint32_t byte_rate = sample_rate_hz * kBlockAlign;
-
-    std::array<uint8_t, 44> header = {};
-    size_t offset = 0;
-    header[offset++] = 'R';
-    header[offset++] = 'I';
-    header[offset++] = 'F';
-    header[offset++] = 'F';
-    AppendLe32(36U + data_bytes, &header, &offset);
-    header[offset++] = 'W';
-    header[offset++] = 'A';
-    header[offset++] = 'V';
-    header[offset++] = 'E';
-    header[offset++] = 'f';
-    header[offset++] = 'm';
-    header[offset++] = 't';
-    header[offset++] = ' ';
-    AppendLe32(16U, &header, &offset);
-    AppendLe16(1U, &header, &offset);
-    AppendLe16(kChannels, &header, &offset);
-    AppendLe32(sample_rate_hz, &header, &offset);
-    AppendLe32(byte_rate, &header, &offset);
-    AppendLe16(kBlockAlign, &header, &offset);
-    AppendLe16(kBitsPerSample, &header, &offset);
-    header[offset++] = 'd';
-    header[offset++] = 'a';
-    header[offset++] = 't';
-    header[offset++] = 'a';
-    AppendLe32(data_bytes, &header, &offset);
-    return header;
-}
-
 bool ReadHttpResponseBody(esp_http_client_handle_t client, HttpResponse* response)
 {
     if (client == nullptr || response == nullptr) {
@@ -934,7 +879,7 @@ HttpResponse PerformUploadStart(const std::string& api_key, size_t num_bytes)
 }
 
 HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
-                                         const recording_service::RecordedClip& clip)
+                                         const AudioSource& audio)
 {
     HttpResponse response = {};
 
@@ -951,7 +896,7 @@ HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
         return response;
     }
 
-    const size_t total_bytes = clip.wav_byte_count();
+    const size_t total_bytes = wav_file::kHeaderBytes + audio.sample_count * sizeof(int16_t);
     char content_length[32] = {};
     std::snprintf(content_length, sizeof(content_length), "%u", static_cast<unsigned>(total_bytes));
     esp_http_client_set_header(client, "Content-Length", content_length);
@@ -967,8 +912,7 @@ HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
         return response;
     }
 
-    const std::array<uint8_t, 44> header =
-        BuildWavHeaderPcm16Mono(clip.sample_count(), clip.sample_rate_hz());
+    const auto header = wav_file::BuildHeader(audio.sample_count, audio.sample_rate_hz);
     const int header_written = esp_http_client_write(
         client, reinterpret_cast<const char*>(header.data()), static_cast<int>(header.size()));
     if (header_written != static_cast<int>(header.size())) {
@@ -980,17 +924,22 @@ HttpResponse PerformUploadFinalizePcmWav(const std::string& upload_url,
     }
 
     bool write_failed = false;
-    clip.ForEachChunk([&](const int16_t* chunk_data, size_t chunk_size) {
-        if (write_failed || chunk_data == nullptr || chunk_size == 0) {
-            return;
+    recording_service::PsramVector<int16_t> chunk(kHttpUploadChunkSamples);
+    for (uint32_t sent = 0; sent < audio.sample_count && !write_failed;) {
+        const size_t wanted = std::min<size_t>(chunk.size(), audio.sample_count - sent);
+        const size_t count = audio.read(sent, chunk.data(), wanted);
+        if (count == 0) {
+            response.error_code = "audio_read_failed";
+            response.error_message = "Could not read the recording from the SD card";
+            esp_http_client_close(client);
+            esp_http_client_cleanup(client);
+            return response;
         }
-        const int bytes_to_write = static_cast<int>(chunk_size * sizeof(int16_t));
-        const int written =
-            esp_http_client_write(client, reinterpret_cast<const char*>(chunk_data), bytes_to_write);
-        if (written != bytes_to_write) {
-            write_failed = true;
-        }
-    });
+        const int bytes_to_write = static_cast<int>(count * sizeof(int16_t));
+        write_failed = esp_http_client_write(client, reinterpret_cast<const char*>(chunk.data()),
+                                             bytes_to_write) != bytes_to_write;
+        sent += static_cast<uint32_t>(count);
+    }
     if (write_failed) {
         response.error_code = "transport_error";
         response.error_message = "Failed streaming Gemini audio upload";
@@ -1050,12 +999,6 @@ HttpResponse PerformGenerateContentWithBody(const std::string& api_key,
 {
     const std::string url = std::string(kGeminiApiBaseUrl) + model_name + ":generateContent";
     return PerformGeminiPost(url, api_key, request_json);
-}
-
-uint32_t ResolveUploadChunkCount(const recording_service::RecordedClip& clip)
-{
-    return static_cast<uint32_t>((clip.sample_count() + kHttpUploadChunkSamples - 1U) /
-                                 kHttpUploadChunkSamples);
 }
 
 }  // namespace
@@ -1353,12 +1296,9 @@ TokenCountResult CountTokens(const std::string& prompt)
     return result;
 }
 
-TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
+TranscriptionResult Transcribe(const AudioSource& audio)
 {
     TranscriptionResult result = {};
-    result.clip_duration_ms = clip.duration_ms();
-    result.wav_bytes = clip.wav_byte_count();
-    result.upload_chunk_count = ResolveUploadChunkCount(clip);
 
     const std::string api_key = GetEffectiveApiKey();
     const std::string model_name = GetEffectiveModelName();
@@ -1367,7 +1307,7 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
         result.error_message = "No Gemini API key configured";
         return result;
     }
-    if (clip.empty()) {
+    if (audio.sample_count == 0 || !audio.read) {
         result.error_code = "empty_audio";
         result.error_message = "No recorded audio available";
         return result;
@@ -1376,7 +1316,8 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
     const int64_t task_started_us = esp_timer_get_time();
 
     // 1. Start a resumable upload to obtain an upload URL.
-    HttpResponse upload_start = PerformUploadStart(api_key, clip.wav_byte_count());
+    HttpResponse upload_start = PerformUploadStart(
+        api_key, wav_file::kHeaderBytes + audio.sample_count * sizeof(int16_t));
     if (!upload_start.error_code.empty() || upload_start.upload_url.empty() ||
         upload_start.status_code < 200 || upload_start.status_code >= 300) {
         result.http_status = upload_start.status_code;
@@ -1392,7 +1333,7 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
 
     // 2. Stream the WAV (header + PCM chunks) and finalize the upload.
     const int64_t upload_started_us = esp_timer_get_time();
-    HttpResponse upload_finalize = PerformUploadFinalizePcmWav(upload_start.upload_url, clip);
+    HttpResponse upload_finalize = PerformUploadFinalizePcmWav(upload_start.upload_url, audio);
     result.http_status = upload_finalize.status_code;
     result.upload_elapsed_ms =
         static_cast<uint64_t>((esp_timer_get_time() - upload_started_us) / 1000ULL);
@@ -1411,12 +1352,34 @@ TranscriptionResult Transcribe(const recording_service::RecordedClip& clip)
     cJSON* file_root =
         cJSON_ParseWithLength(upload_finalize.body.c_str(), upload_finalize.body.size());
     const std::string file_uri = JsonNestedStringField(file_root, "file", "uri");
+    const std::string file_name = JsonNestedStringField(file_root, "file", "name");
+    std::string file_state = JsonNestedStringField(file_root, "file", "state");
     if (file_root != nullptr) {
         cJSON_Delete(file_root);
     }
     if (file_uri.empty()) {
         result.error_code = "file_uri_missing";
         result.error_message = "Gemini upload did not return a file URI";
+        return result;
+    }
+
+    // Longer audio can still be processing after the upload, and is refused until it is ready.
+    for (int attempt = 0; file_state == "PROCESSING" && attempt < kFileReadyAttempts; ++attempt) {
+        vTaskDelay(kFileReadyPollInterval);
+        const HttpResponse status = PerformGeminiModelGet(api_key, file_name);
+        if (!status.error_code.empty() || status.status_code != 200) {
+            continue;
+        }
+        cJSON* status_root = cJSON_ParseWithLength(status.body.c_str(), status.body.size());
+        file_state = JsonStringField(status_root, "state");
+        if (status_root != nullptr) {
+            cJSON_Delete(status_root);
+        }
+    }
+    if (file_state == "PROCESSING") {
+        result.http_status = 0;  // Nothing was refused, so the caller should try again later.
+        result.error_code = "file_not_ready";
+        result.error_message = "Gemini is still processing the audio";
         return result;
     }
 

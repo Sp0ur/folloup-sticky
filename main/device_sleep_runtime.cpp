@@ -19,12 +19,14 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "imu_service.h"
+#include "meeting_service.h"
 #include "recording_service.h"
 #include "status_bar_runtime.h"
 #include "waveshare_board_config.h"
 #include "playback_service.h"
 #include "storage_service.h"
 #include "timezone_service.h"
+#include "transcription_service.h"
 #include "wifi_service.h"
 
 namespace device_sleep_runtime {
@@ -135,6 +137,11 @@ device_sleep_service::BlockerReason GetAutoSleepBlocker(void*)
         return device_sleep_service::BlockerReason::kShutdownPending;
     }
 
+    // From the press on Start until the file is closed.
+    if (meeting_service::IsActive()) {
+        return device_sleep_service::BlockerReason::kRecordingActive;
+    }
+
     if (recording_service::IsInitialized()) {
         const recording_service::UiState recording_state = recording_service::GetUiState();
         if (recording_state.saving || recording_state.exporting) {
@@ -162,6 +169,11 @@ device_sleep_service::BlockerReason GetAutoSleepBlocker(void*)
 
     if (timezone_service::IsSyncInProgress()) {
         return device_sleep_service::BlockerReason::kTimeSync;
+    }
+
+    // Light sleep drops Wi-Fi, which would cut an upload off. Waiting for Wi-Fi does not count.
+    if (transcription_service::IsActive()) {
+        return device_sleep_service::BlockerReason::kTranscription;
     }
 
     if (display_service::IsRefreshInProgress()) {

@@ -19,6 +19,7 @@ enum class NavigationScope : uint8_t {
     kFollowUp,
     kDetails,
     kOnboarding,
+    kMeeting,
 };
 
 enum class NavigationItemSection : uint8_t {
@@ -35,6 +36,7 @@ enum class NavigationItemSection : uint8_t {
     kFollowUpPageTimelineGroups,
     kDetailsPageControls,
     kOnboardingPageControls,
+    kMeetingPageControls,
 };
 
 enum class NavigationItemRole : uint8_t {
@@ -76,6 +78,8 @@ enum class NavigationItemRole : uint8_t {
     kOnboardingPageClose,
     kOnboardingPagePrev,
     kOnboardingPageNext,
+    kMeetingPageRecordButton,
+    kMeetingPageTranscribeToggle,
 };
 
 struct NavigationItemDescriptor {
@@ -97,7 +101,8 @@ struct NavigationModel {
 NavigationModel BuildSettingsPageNavigationModel();
 NavigationModel BuildWifiPageNavigationModel();
 NavigationModel BuildTimePageNavigationModel();
-NavigationModel BuildDashboardPageNavigationModel();
+NavigationModel BuildDashboardPageNavigationModel(int menu_item_count);
+NavigationModel BuildMeetingPageNavigationModel();
 NavigationModel BuildVibeCheckPageNavigationModel();
 NavigationModel BuildSummarizePageNavigationModel();
 NavigationModel BuildNotesPageNavigationModel(int timeline_group_count);

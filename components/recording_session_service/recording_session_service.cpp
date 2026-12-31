@@ -12,10 +12,10 @@
 #include "followup_task_config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "gemini_service.h"
 #include "playback_service.h"
 #include "storage_service.h"
 #include "system_sound_service.h"
+#include "transcription_service.h"
 
 namespace recording_session_service {
 namespace {
@@ -29,9 +29,11 @@ constexpr const char* kStopCueStatus = "Finishing recording";
 constexpr const char* kPlayingBackStatus = "Playing back";
 constexpr const char* kChooseTagStatus = "Choose recording type";
 constexpr const char* kSavingStatus = "Saving recording";
-constexpr const char* kTranscribingStatus = "Transcribing recording";
-constexpr const char* kSavedWithoutTranscriptStatus =
-    "Recording saved without transcription";
+constexpr const char* kTranscriptionOnStatus = "Transcription on";
+constexpr const char* kTranscriptionOffStatus = "Transcription off";
+constexpr const char* kSavedStatus = "Saved to SD";
+constexpr const char* kSavedTranscribingStatus = "Saved, transcribing";
+constexpr const char* kSavedQueuedStatus = "Saved, will transcribe later";
 constexpr const char* kDiscardedStatus = "Recording discarded";
 constexpr uint32_t kMinTranscriptionDurationMs = 500;
 constexpr uint32_t kFallbackAudioSampleRateHz = 24000;
@@ -39,10 +41,11 @@ constexpr size_t kSignalWindowSamples = 240;
 constexpr int32_t kSpeechPeakThreshold = 700;
 constexpr size_t kMinSpeechWindows = 3;
 
-constexpr std::array<TagOption, 4> kTagOptions = {{
+constexpr std::array<TagOption, 5> kTagOptions = {{
     {.tag = recording_archive_service::RecordingTag::kNote, .label_text = "Note"},
     {.tag = recording_archive_service::RecordingTag::kTask, .label_text = "Task"},
     {.tag = recording_archive_service::RecordingTag::kIdea, .label_text = "Idea"},
+    {.label_text = "Transcribe", .is_transcribe_toggle = true},
     {.label_text = "Discard", .is_discard = true},
 }};
 
@@ -57,7 +60,6 @@ EventHandler s_event_handler = nullptr;
 void* s_event_context = nullptr;
 bool s_initialized = false;
 Snapshot s_snapshot = {};
-std::string s_pending_recording_id = {};
 
 // Cue tokens make a late callback harmless: every cue we queue bumps the token, so a
 // result that arrives after the session has moved on (cancel, failure, a new recording)
@@ -172,9 +174,6 @@ BlockedReason EvaluateBlockedReason(const Context& context)
     if (!recording_service::IsInitialized()) {
         return BlockedReason::kRecorderUnavailable;
     }
-    if (transcription_service::GetSnapshot().request_in_flight) {
-        return BlockedReason::kTranscriptionInFlight;
-    }
     return BlockedReason::kNone;
 }
 
@@ -189,8 +188,6 @@ const char* BlockedReasonStatusMessage(BlockedReason reason)
             return "Wait for SD activity to finish";
         case BlockedReason::kRecorderUnavailable:
             return "Recorder unavailable";
-        case BlockedReason::kTranscriptionInFlight:
-            return "Wait for transcription to finish";
         case BlockedReason::kNone:
         default:
             return "";
@@ -204,20 +201,16 @@ void ResetToIdleLocked()
     s_snapshot.phase = Phase::kIdle;
     s_snapshot.has_clip = false;
     s_snapshot.clip_saved = false;
-    s_snapshot.transcript_saved = false;
-    s_snapshot.request_in_flight = false;
+    s_snapshot.transcribe = true;
     s_snapshot.recorded_samples = 0;
     s_snapshot.duration_ms = 0;
     s_snapshot.input_level_percent = 0;
     s_snapshot.stop_reason = recording_service::StopReason::kNone;
     s_snapshot.last_saved_recording_id.clear();
     s_snapshot.last_saved_recording_path.clear();
-    s_snapshot.last_saved_transcript_path.clear();
-    s_snapshot.last_transcript.clear();
     s_snapshot.last_error_code.clear();
     s_snapshot.last_error_message.clear();
     s_snapshot.last_status_message = kIdleStatus;
-    s_pending_recording_id.clear();
     // Invalidate any cue callback still in flight, so a late result cannot resurrect a
     // session that was just cancelled.
     ++s_cue_token;
@@ -321,7 +314,8 @@ void HandleStopCueResult(uint32_t token, SoundCuePlaybackResult result)
     }
 
     clip = recording_service::GetRecordedClip();
-    if (!StartClipPlayback(clip)) {
+    // Replaying a memo out loud would interrupt, and be recorded into, a running meeting.
+    if (recording_service::GetUiState().streaming || !StartClipPlayback(clip)) {
         AdvanceToTagSelection("playback unavailable");
     }
 }
@@ -391,66 +385,9 @@ Snapshot GetSnapshot()
     return s_snapshot;
 }
 
-const std::array<TagOption, 4>& TagOptions()
+const std::array<TagOption, 5>& TagOptions()
 {
     return kTagOptions;
-}
-
-bool BeginArchivedTranscription(const std::string& recording_id)
-{
-    if (Init() != ESP_OK || recording_id.empty()) {
-        return false;
-    }
-
-    // Reuse the recording->transcription pipeline for an already-archived clip: load its WAV
-    // back into memory, hand it to the same transcription service, and let the existing
-    // HandleTranscriptionEvent path save the transcript and drive the toasts.
-    if (transcription_service::GetSnapshot().request_in_flight) {
-        return false;  // a recording or another re-transcribe is already running
-    }
-
-    recording_service::RecordedClipPtr clip = recording_archive_service::LoadClip(recording_id);
-    if (!clip || clip->empty()) {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.phase = Phase::kFailed;
-        s_snapshot.request_in_flight = false;
-        s_snapshot.last_status_message = "Couldn't load recording audio";
-        s_snapshot.last_error_code = "clip_load_failed";
-        s_snapshot.last_error_message = "Failed to read WAV from SD";
-        NotifyLocked();
-        return false;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.clip_saved = true;  // the recording already lives on SD
-        s_snapshot.transcript_saved = false;
-        s_pending_recording_id = recording_id;
-    }
-
-    if (transcription_service::BeginTranscription(clip)) {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.phase = Phase::kTranscribing;
-        s_snapshot.request_in_flight = true;
-        s_snapshot.last_status_message = kTranscribingStatus;
-        s_snapshot.last_error_code.clear();
-        s_snapshot.last_error_message.clear();
-        NotifyLocked();
-        return true;
-    }
-
-    // Couldn't start (e.g. Gemini not ready): surface the transcription error as a failure.
-    const transcription_service::Snapshot ts = transcription_service::GetSnapshot();
-    std::lock_guard<std::mutex> lock(s_mutex);
-    s_snapshot.phase = Phase::kFailed;
-    s_snapshot.request_in_flight = false;
-    s_snapshot.last_status_message =
-        ts.last_status_message.empty() ? "Transcription unavailable" : ts.last_status_message;
-    s_snapshot.last_error_code = ts.last_error_code;
-    s_snapshot.last_error_message = ts.last_error_message;
-    s_pending_recording_id.clear();
-    NotifyLocked();
-    return false;
 }
 
 bool HandlePowerPressDown(const Context& context)
@@ -464,8 +401,7 @@ bool HandlePowerPressDown(const Context& context)
         // No new take while the previous one is still being cued, replayed, or resolved.
         if (s_snapshot.phase == Phase::kStartCue || s_snapshot.phase == Phase::kStopCue ||
             s_snapshot.phase == Phase::kPlayingBack ||
-            s_snapshot.phase == Phase::kAwaitingTagSelection ||
-            s_snapshot.phase == Phase::kTranscribing) {
+            s_snapshot.phase == Phase::kAwaitingTagSelection) {
             return false;
         }
 
@@ -666,13 +602,22 @@ bool SubmitTagSelection(int selected_index)
         }
     }
 
+    if (kTagOptions[static_cast<size_t>(selected_index)].is_transcribe_toggle) {
+        // Still choosing: the changed status makes the app show the menu again.
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_snapshot.transcribe = !s_snapshot.transcribe;
+        s_snapshot.last_status_message =
+            s_snapshot.transcribe ? kTranscriptionOnStatus : kTranscriptionOffStatus;
+        NotifyLocked();
+        return true;
+    }
+
     if (kTagOptions[static_cast<size_t>(selected_index)].is_discard) {
         recording_service::DiscardClip();
         std::lock_guard<std::mutex> lock(s_mutex);
         s_snapshot.phase = Phase::kComplete;
         s_snapshot.has_clip = false;
         s_snapshot.clip_saved = false;
-        s_snapshot.transcript_saved = false;
         s_snapshot.last_status_message = kDiscardedStatus;
         s_snapshot.last_error_code.clear();
         s_snapshot.last_error_message.clear();
@@ -702,6 +647,7 @@ bool SubmitTagSelection(int selected_index)
 
     recording_archive_service::SaveOptions options = {};
     options.tag = kTagOptions[static_cast<size_t>(selected_index)].tag;
+    options.transcribe = GetSnapshot().transcribe;
     ESP_LOGI(kTag,
              "Starting archive save: tag=%s samples=%u duration_ms=%lu",
              recording_archive_service::TagName(options.tag),
@@ -719,61 +665,25 @@ bool SubmitTagSelection(int selected_index)
              save_result.metadata_path.empty() ? "<none>" : save_result.metadata_path.c_str(),
              save_result.error_code.empty() ? "<none>" : save_result.error_code.c_str());
 
-    const bool should_transcribe = save_result.clip_saved && gemini_service::GetSnapshot().runtime.ready;
-    ESP_LOGI(kTag,
-             "Transcription decision: clip_saved=%d gemini_ready=%d should_transcribe=%d",
-             save_result.clip_saved ? 1 : 0,
-             gemini_service::GetSnapshot().runtime.ready ? 1 : 0,
-             should_transcribe ? 1 : 0);
-
+    recording_service::DiscardClip();
+    const char* saved_status = !options.transcribe ? kSavedStatus
+                               : transcription_service::CanRunNow() ? kSavedTranscribingStatus
+                                                                    : kSavedQueuedStatus;
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         s_snapshot.clip_saved = save_result.clip_saved;
-        s_snapshot.transcript_saved = false;
         s_snapshot.last_saved_recording_id = save_result.recording_id;
         s_snapshot.last_saved_recording_path = save_result.recording_path;
-        s_snapshot.last_saved_transcript_path = save_result.transcript_path;
-        s_pending_recording_id = save_result.recording_id;
-    }
-
-    if (should_transcribe && transcription_service::BeginTranscription(clip)) {
-        recording_service::DiscardClip();
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.phase = Phase::kTranscribing;
-        s_snapshot.request_in_flight = true;
-        s_snapshot.last_status_message = kTranscribingStatus;
-        s_snapshot.last_error_code.clear();
-        s_snapshot.last_error_message.clear();
-        NotifyLocked();
-        return true;
-    }
-
-    if (should_transcribe) {
-        ESP_LOGW(kTag,
-                 "Transcription did not start after save: id=%s",
-                 save_result.recording_id.empty() ? "<none>" : save_result.recording_id.c_str());
-    }
-
-    recording_service::DiscardClip();
-    {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.request_in_flight = false;
         s_snapshot.phase = save_result.clip_saved ? Phase::kComplete : Phase::kFailed;
-        s_snapshot.last_status_message = save_result.clip_saved
-                                             ? kSavedWithoutTranscriptStatus
-                                             : (save_result.status_message.empty()
-                                                    ? "Save failed"
-                                                    : save_result.status_message);
+        s_snapshot.last_status_message =
+            save_result.clip_saved ? saved_status
+            : save_result.status_message.empty() ? "Save failed" : save_result.status_message;
         s_snapshot.last_error_code = save_result.error_code;
         s_snapshot.last_error_message = save_result.error_message;
-        if (save_result.clip_saved && !save_result.error_code.empty()) {
-            // Keep the saved result but surface the archive warning.
-            s_snapshot.last_error_message = save_result.error_message;
-        } else if (save_result.clip_saved) {
-            s_snapshot.last_error_code.clear();
-            s_snapshot.last_error_message.clear();
-        }
         NotifyLocked();
+    }
+    if (save_result.clip_saved && options.transcribe) {
+        transcription_service::Kick();
     }
     return save_result.clip_saved;
 }
@@ -802,7 +712,6 @@ void HandleRecordingEvent(const recording_service::Event& event)
     {
         std::lock_guard<std::mutex> lock(s_mutex);
         SyncRecordingStateLocked(event.ui_state);
-        s_snapshot.request_in_flight = transcription_service::GetSnapshot().request_in_flight;
 
         if (event.state == recording_service::State::kArmed && s_snapshot.phase == Phase::kIdle) {
             s_snapshot.phase = Phase::kArmed;
@@ -849,75 +758,6 @@ void HandleRecordingEvent(const recording_service::Event& event)
     }
 }
 
-void HandleTranscriptionEvent(const transcription_service::Event& event)
-{
-    if (Init() != ESP_OK) {
-        return;
-    }
-
-    bool should_attach_transcript = false;
-    std::string pending_recording_id;
-    std::string transcript_text;
-    {
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.request_in_flight = event.snapshot.request_in_flight;
-        if (s_snapshot.phase == Phase::kTranscribing && !event.snapshot.request_in_flight &&
-            !event.snapshot.last_transcript.empty() && !s_pending_recording_id.empty()) {
-            should_attach_transcript = true;
-            pending_recording_id = s_pending_recording_id;
-            transcript_text = event.snapshot.last_transcript;
-        }
-    }
-
-    if (should_attach_transcript) {
-        ESP_LOGI(kTag,
-                 "Attaching transcript to saved recording: id=%s chars=%u",
-                 pending_recording_id.c_str(),
-                 static_cast<unsigned>(transcript_text.size()));
-        const recording_archive_service::SaveResult save_result =
-            recording_archive_service::SaveTranscript(pending_recording_id, transcript_text);
-        ESP_LOGI(kTag,
-                 "Transcript save result: success=%d transcript_saved=%d metadata_saved=%d transcript=%s metadata=%s error=%s",
-                 save_result.success ? 1 : 0,
-                 save_result.transcript_saved ? 1 : 0,
-                 save_result.metadata_saved ? 1 : 0,
-                 save_result.transcript_path.empty() ? "<none>" : save_result.transcript_path.c_str(),
-                 save_result.metadata_path.empty() ? "<none>" : save_result.metadata_path.c_str(),
-                 save_result.error_code.empty() ? "<none>" : save_result.error_code.c_str());
-        std::lock_guard<std::mutex> lock(s_mutex);
-        s_snapshot.transcript_saved = save_result.transcript_saved;
-        s_snapshot.last_saved_transcript_path = save_result.transcript_path;
-        s_snapshot.last_transcript = transcript_text;
-        s_snapshot.phase = Phase::kComplete;
-        s_snapshot.request_in_flight = false;
-        s_snapshot.last_status_message = save_result.transcript_saved
-                                             ? "Transcript saved to SD"
-                                             : kSavedWithoutTranscriptStatus;
-        if (save_result.transcript_saved) {
-            s_snapshot.last_error_code = save_result.error_code;
-            s_snapshot.last_error_message = save_result.error_message;
-        } else {
-            s_snapshot.last_error_code = event.snapshot.last_error_code;
-            s_snapshot.last_error_message = event.snapshot.last_error_message;
-        }
-        s_pending_recording_id.clear();
-        NotifyLocked();
-        return;
-    }
-
-    std::lock_guard<std::mutex> lock(s_mutex);
-    if (s_snapshot.phase == Phase::kTranscribing && !event.snapshot.request_in_flight) {
-        s_snapshot.phase = s_snapshot.clip_saved ? Phase::kComplete : Phase::kFailed;
-        s_snapshot.last_status_message = s_snapshot.clip_saved
-                                             ? kSavedWithoutTranscriptStatus
-                                             : "Transcription failed";
-        s_snapshot.last_error_code = event.snapshot.last_error_code;
-        s_snapshot.last_error_message = event.snapshot.last_error_message;
-        s_pending_recording_id.clear();
-    }
-    NotifyLocked();
-}
-
 const char* PhaseName(Phase phase)
 {
     switch (phase) {
@@ -935,8 +775,6 @@ const char* PhaseName(Phase phase)
             return "awaiting_tag_selection";
         case Phase::kSaving:
             return "saving";
-        case Phase::kTranscribing:
-            return "transcribing";
         case Phase::kComplete:
             return "complete";
         case Phase::kFailed:

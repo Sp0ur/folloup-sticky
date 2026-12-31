@@ -83,6 +83,8 @@ std::string TagText(RecordingTag tag)
             return "Task";
         case RecordingTag::kIdea:
             return "Idea";
+        case RecordingTag::kMeeting:
+            return "Meeting";
         case RecordingTag::kNote:
         default:
             return "Note";
